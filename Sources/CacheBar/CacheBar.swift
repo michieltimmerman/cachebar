@@ -11,10 +11,15 @@
 // where the app lives, not on its signature: ad-hoc and Apple Development builds
 // alike get it from ~/Applications, the Desktop, Downloads or a build folder, and
 // UNErrorDomain Code=1 ("Notifications are not allowed for this application") from
-// /private/tmp (macOS 26, 2026-10-31). When refused, banners go through the
-// deprecated NSUserNotificationCenter, which has no such gate and still shows them
-// as CacheBar, with its icon. A bare binary (`swift run`) has no bundle for either
-// and falls back to osascript.
+// /private/tmp (macOS 26, 2026-10-31). What macOS answered is read from its
+// notification settings, not from the authorization request, which comes back
+// without a grant and with an error both when macOS refuses this copy and when
+// the user switched CacheBar off in System Settings (macOS 27.2.1, 2026-12-10).
+// Switched off: nothing is posted, and the menu says so. Refused: banners go
+// through the deprecated NSUserNotificationCenter up to macOS 26, and through
+// osascript from macOS 27, which denies the old center to a process that has
+// talked to the new one. A bare binary (`swift run`) has no bundle for either
+// center and uses osascript too.
 import AppKit
 import ServiceManagement
 import SwiftUI
@@ -229,20 +234,24 @@ func describe(_ error: Error) -> String {
 
 // MARK: - Notifications
 
-/// What clicking a notification does. Never "open the chat": no deep link into an
-/// existing chat is safe (AGENTS.md, Hazards), so chat notifications carry none.
+/// What a click does: on a notification, or on the menu's line about notifications
+/// being off. Never "open the chat": no deep link into an existing chat is safe
+/// (AGENTS.md, Hazards), so chat notifications carry none.
 enum NoteAction: String {
     /// Open the newer release's page.
     case update
     case settings
+    /// System Settings → Notifications → CacheBar.
+    case notifications
 
     static let key = "cachebar-action"
 
     func perform() {
-        debug("notification clicked: \(rawValue)")
+        debug("click: \(rawValue)")
         switch self {
         case .update: Monitor.shared.availableUpdate.map { Updates.open($0.page) }
         case .settings: SettingsWindow.shared.show()
+        case .notifications: Notifier.systemSettings.map(Updates.open)
         }
     }
 
@@ -255,35 +264,151 @@ enum NoteAction: String {
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     static let shared = Notifier()
 
-    private var useNative = false
-    /// The user turned CacheBar's notifications down in the native prompt: respect
-    /// that rather than reaching them through the deprecated center instead.
-    private var declined = false
+    /// How a notification leaves the app.
+    enum Route: Equatable {
+        /// macOS hasn't answered yet (its permission prompt may be showing).
+        case pending
+        case native
+        /// Off for CacheBar in System Settings: the prompt was answered with no, or
+        /// went unanswered. Respected — nothing is posted through another route —
+        /// but the menu says so, as a silent CacheBar looks like a broken one.
+        case off
+        /// macOS refuses this copy the native route (seen for an app under
+        /// /private/tmp, whatever its signature), with its reason.
+        case refused(String)
+        /// A bare binary (`swift run`): no bundle for either center.
+        case script
+    }
+
+    private struct Note {
+        let title: String
+        let body: String
+        let group: String
+        let action: NoteAction?
+        let at = Date()
+    }
+
+    private(set) var route = Route.pending {
+        didSet { if route != oldValue { onChange?(route) } }
+    }
+    /// Called on the main thread when the route changes (the menu's line).
+    var onChange: ((Route) -> Void)?
+    /// Posted before macOS answered; delivered once it has, the newest per group.
+    private var held: [Note] = []
+    /// A held notification older than this is dropped instead: "5m left" is no
+    /// longer true by the time a prompt that sat unanswered gets its yes.
+    private static let heldLimit: TimeInterval = 300
     /// Test hook: the inbox's "click" performs the last notification's action.
     private(set) var lastAction: NoteAction?
 
+    /// Test hook: CACHEBAR_TEST_NOTIFICATIONS=off|refused|native stands in for
+    /// macOS's answer, which a test can't set.
+    private let forced: Route? = {
+        switch appEnv["CACHEBAR_TEST_NOTIFICATIONS"] {
+        case "off": return .off
+        case "refused": return .refused("test")
+        case "native": return .native
+        default: return nil
+        }
+    }()
+
+    /// macOS 27 denies NSUserNotificationCenter to a process that has talked to
+    /// UNUserNotificationCenter ("You can't mix modern clients with legacy
+    /// clients" in usernoted's log), and asking for authorization is such talk.
+    private var legacyUsable: Bool {
+        if #available(macOS 27, *) { return false }
+        return true
+    }
+
     func requestAuthorization() {
+        if let forced {
+            settle(forced)
+            return
+        }
         guard Bundle.main.bundleIdentifier != nil else {
             debug("notifications: osascript (no app bundle)")
+            route = .script
             return
         }
         guard !noBanners else { return }
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         center.requestAuthorization(options: [.alert, .sound]) { granted, error in
-            // An error means macOS refuses the app this route (seen for an app
-            // under /private/tmp, whatever its signature); no error and no grant
-            // means the user said no.
-            let declined = !granted && error == nil
-            debug(granted ? "notifications: UNUserNotificationCenter"
-                : declined ? "notifications: declined by the user"
-                : "notifications: NSUserNotificationCenter (native refused: "
-                    + "\(error.map { String(describing: $0) } ?? "")))")
-            DispatchQueue.main.async {
-                self.useNative = granted
-                self.declined = declined
+            let why = error.map(Self.describe)
+            // The grant alone can't tell "off in System Settings" from "macOS
+            // refuses this copy": both come back without a grant, and both can
+            // carry an error. The settings can.
+            center.getNotificationSettings { settings in
+                let status = settings.authorizationStatus
+                DispatchQueue.main.async { self.settle(Self.route(granted: granted, status: status, why: why)) }
             }
         }
+    }
+
+    /// Ask again: System Settings may have been changed since (every tick).
+    func refresh() {
+        guard !noBanners, forced == nil, route != .pending, route != .script else { return }
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let status = settings.authorizationStatus
+            DispatchQueue.main.async {
+                switch status {
+                case .authorized, .provisional: self.settle(.native)
+                case .denied: self.settle(.off)
+                default: break
+                }
+            }
+        }
+    }
+
+    static func route(granted: Bool, status: UNAuthorizationStatus, why: String?) -> Route {
+        if granted || status == .authorized || status == .provisional { return .native }
+        if status == .denied { return .off }
+        // No grant, no error, no recorded denial: the prompt was just declined.
+        return why.map { .refused($0) } ?? .off
+    }
+
+    static func describe(_ error: Error) -> String {
+        let e = error as NSError
+        return "\(e.domain) \(e.code): \(e.localizedDescription)"
+    }
+
+    private func settle(_ new: Route) {
+        guard new != route else { return }
+        switch new {
+        case .native: debug("notifications: UNUserNotificationCenter")
+        case .off: debug("notifications: off for CacheBar in System Settings")
+        case .refused(let why):
+            debug("notifications: \(legacyUsable ? "NSUserNotificationCenter" : "osascript") (native refused: \(why))")
+        case .pending, .script: break
+        }
+        route = new
+        let waiting = held
+        held = []
+        for n in waiting {
+            if Date().timeIntervalSince(n.at) <= Self.heldLimit {
+                deliver(n)
+            } else {
+                debug("notifications: dropped \"\(n.title)\", held too long to still be true")
+            }
+        }
+    }
+
+    /// What the menu says while notifications can't arrive as they should.
+    var note: (text: String, opensSettings: Bool)? {
+        switch route {
+        case .off:
+            return ("⚠️ Notifications are off for CacheBar — open System Settings…", true)
+        case .refused where !legacyUsable:
+            return ("⚠️ macOS refuses CacheBar's notifications here: plain banners that can't be clicked", false)
+        default:
+            return nil
+        }
+    }
+
+    /// System Settings → Notifications → CacheBar.
+    static var systemSettings: URL? {
+        URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id="
+            + (Bundle.main.bundleIdentifier ?? ""))
     }
 
     /// One `group` per session: a session's newer banner replaces its own earlier
@@ -291,20 +416,36 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     func post(title: String, body: String, group: String = "cachebar", action: NoteAction? = nil) {
         debug("notify: \(title) — \(body)" + (action.map { " [click: \($0.rawValue)]" } ?? ""))
         lastAction = action
-        if noBanners || declined { return }
-        let info: [String: Any] = action.map { [NoteAction.key: $0.rawValue] } ?? [:]
-        if useNative {
+        if noBanners { return }
+        deliver(Note(title: title, body: body, group: group, action: action))
+    }
+
+    private func deliver(_ n: Note) {
+        let (title, body, group) = (n.title, n.body, n.group)
+        let info: [String: Any] = n.action.map { [NoteAction.key: $0.rawValue] } ?? [:]
+        switch route {
+        case .pending:
+            held.removeAll { $0.group == group }
+            held.append(n)
+            return
+        case .off:
+            return
+        case .native:
             let content = UNMutableNotificationContent()
             content.title = title
             content.body = body
             content.userInfo = info
             UNUserNotificationCenter.current().add(
-                UNNotificationRequest(identifier: group, content: content, trigger: nil))
+                UNNotificationRequest(identifier: group, content: content, trigger: nil)
+            ) { error in
+                if let error { debug("error: notification not accepted: \(Self.describe(error))") }
+            }
             return
-        }
-        if Bundle.main.bundleIdentifier != nil {
+        case .refused where legacyUsable:
             LegacyNotifier.shared.post(title: title, body: body, group: group, info: info)
             return
+        case .refused, .script:
+            break
         }
         // Title and body travel as arguments, never inside the script text, so a
         // chat title can't break (or inject into) the AppleScript; "--" keeps a
@@ -340,9 +481,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     }
 }
 
-/// The fallback when macOS refuses UNUserNotificationCenter. The
-/// deprecated NSUserNotificationCenter asks for no authorization (terminal-notifier
-/// relies on the same), and its banners still show as CacheBar, with its icon.
+/// The fallback when macOS refuses UNUserNotificationCenter, up to macOS 26
+/// (`Notifier.legacyUsable`). The deprecated NSUserNotificationCenter asks for no
+/// authorization, and its banners still show as CacheBar, with its icon.
 /// Its deprecation warnings are expected; Swift has no way to silence them here.
 final class LegacyNotifier: NSObject, NSUserNotificationCenterDelegate {
     static let shared = LegacyNotifier()
@@ -572,6 +713,8 @@ final class Monitor: ObservableObject {
         return Release(version: v, page: page)
     }()
     @Published var updateStatus: String?
+    /// Why notifications don't arrive as they should (`Notifier.note`).
+    @Published var notificationNote: (text: String, opensSettings: Bool)?
 
     private var dataTitle = "🫥"
     private var lastState: [String: String] = [:]
@@ -600,6 +743,11 @@ final class Monitor: ObservableObject {
     private var sigterm: DispatchSourceSignal?
 
     func start() {
+        Notifier.shared.onChange = { [weak self] _ in
+            let note = Notifier.shared.note
+            debug("menu note: \(note?.text ?? "none")")
+            self?.notificationNote = note
+        }
         Notifier.shared.requestAuthorization()
         let ws = NSWorkspace.shared.notificationCenter
         ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) {
@@ -640,6 +788,8 @@ final class Monitor: ObservableObject {
 
     private func tick() {
         readInbox()
+        // The switch in System Settings may have been flipped since.
+        Notifier.shared.refresh()
         watcher.update()
         if prefs.checksUpdates, !asleep,
            lastUpdateCheck.map({ Date().timeIntervalSince($0) >= updateCheckEvery }) ?? true {
@@ -841,6 +991,7 @@ final class Monitor: ObservableObject {
             case "check updates": checkForUpdates()
             case "compat": checkCompat()
             case "settings": SettingsWindow.shared.show()
+            case "notification settings": NoteAction.notifications.perform()
             default: break
             }
         }
@@ -1016,6 +1167,12 @@ final class Monitor: ObservableObject {
         return dataAt == nil ? "…" : dataTitle
     }
 
+    /// The menu's line about notifications that can't arrive; nothing to say while
+    /// CacheBar's own Notifications setting is off.
+    var notificationLine: (text: String, opensSettings: Bool)? {
+        prefs.notifies ? notificationNote : nil
+    }
+
     /// What's wrong, for the top of the menu; empty when nothing is.
     var problemLines: [String] {
         var lines: [String] = []
@@ -1072,6 +1229,50 @@ func printStatus() -> Int32 {
     }
 }
 
+/// `CacheBar --notifications`: what macOS has on record for this copy's
+/// notifications. Only reads the settings, so it never brings up the prompt.
+/// Non-zero when macOS doesn't let this copy notify.
+func printNotificationStatus() -> Int32 {
+    guard let id = Bundle.main.bundleIdentifier else {
+        print("No app bundle (a bare binary): notifications go through osascript.")
+        return 0
+    }
+    print("app:           \(Bundle.main.bundlePath) (\(id))")
+    let done = DispatchSemaphore(value: 0)
+    var code: Int32 = 1
+    UNUserNotificationCenter.current().getNotificationSettings { s in
+        func name(_ v: UNNotificationSetting) -> String {
+            switch v {
+            case .enabled: return "on"
+            case .disabled: return "off"
+            default: return "not supported"
+            }
+        }
+        let status: String
+        switch s.authorizationStatus {
+        case .authorized: status = "allowed"
+        case .provisional: status = "allowed (provisional: delivered quietly)"
+        case .denied: status = "off — System Settings → Notifications → CacheBar → Allow notifications"
+        case .notDetermined: status = "not asked yet, or macOS refuses this copy (CacheBar asks at launch)"
+        default: status = "unknown (\(s.authorizationStatus.rawValue))"
+        }
+        let style: String
+        switch s.alertStyle {
+        case .banner: style = "banners"
+        case .alert: style = "alerts"
+        default: style = "none (Notification Center only)"
+        }
+        print("notifications: \(status)")
+        print("  style:       \(style)")
+        print("  on screen:   \(name(s.alertSetting)) · Notification Center: \(name(s.notificationCenterSetting))"
+            + " · sound: \(name(s.soundSetting))")
+        code = s.authorizationStatus == .authorized || s.authorizationStatus == .provisional ? 0 : 1
+        done.signal()
+    }
+    if done.wait(timeout: .now() + 10) == .timedOut { print("notifications: macOS did not answer") }
+    return code
+}
+
 /// `CacheBar --compat`: ai-cache-bar.py --compat with the Python the app would use;
 /// its exit status (0 fine, 1 a problem, 2 nothing to check).
 func printCompat() -> Int32 {
@@ -1115,6 +1316,8 @@ struct CacheBarApp: App {
             exit(0)
         case .status:
             exit(printStatus())
+        case .notifications:
+            exit(printNotificationStatus())
         case .compat:
             exit(printCompat())
         case .run:
@@ -1158,6 +1361,14 @@ struct CacheBarApp: App {
                 set: { monitor.setLaunchAtLogin($0) }))
             if let note = monitor.launchAtLoginNote { Text(note) }
             Button("Refresh now") { monitor.refresh() }
+            if let note = monitor.notificationLine {
+                if note.opensSettings {
+                    // Not a chat: System Settings is safe to open (AGENTS.md rule 6).
+                    Button(note.text) { NoteAction.notifications.perform() }
+                } else {
+                    Text(note.text)
+                }
+            }
             Button("Send test notification") { monitor.sendTestNotification() }
             Divider()
             Button("Settings…") { SettingsWindow.shared.show() }

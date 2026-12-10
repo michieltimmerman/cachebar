@@ -70,7 +70,8 @@ enum Updates {
         init(_ s: String) { errorDescription = s }
     }
 
-    /// Opens a release page; CACHEBAR_OPEN_DRY_RUN=1 only logs it (tests).
+    /// Opens a page (a release's, or CacheBar's in System Settings);
+    /// CACHEBAR_OPEN_DRY_RUN=1 only logs it (tests).
     static func open(_ url: URL) {
         debug("opening \(url.absoluteString)")
         if appEnv["CACHEBAR_OPEN_DRY_RUN"] == "1" { return }

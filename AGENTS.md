@@ -48,7 +48,9 @@ correct it in place and keep what was believed before, marked superseded.
    actions; there is no safe way to open a chat (see Hazards). Do not add links,
    click handlers, or buttons that "open" a session. Clicks that open something
    other than a chat are fine and go through `NoteAction` (`update`: the release
-   page; `settings`: the Settings window). Superseded: until 2026-11-27 this rule
+   page; `settings`: the Settings window; `notifications`: CacheBar's page in
+   System Settings → Notifications, from the menu's line while notifications are
+   off). Superseded: until 2026-11-27 this rule
    read "Nothing is clickable", which also ruled out the update notification.
 7. **Known ≠ estimated, and the UI must say which.** Claude's TTL tier is
    recorded per turn in the transcript → deterministic 🔥/⚠️/❄️ states, exact
@@ -63,17 +65,33 @@ correct it in place and keep what was believed before, marked superseded.
    changed while asleep instead of announcing it (a poll that started before the
    wake never becomes the baseline). An unlock without sleep only refreshes. The
    CLI keeps `~/.claude/.ai-cache-bar-state.json` and seeds it on its first run
-   (no state file yet: record, don't announce). Delivery in the app:
-   `UNUserNotificationCenter` when granted (any signature, from a normal folder),
-   else
-   `NSUserNotificationCenter`, else `osascript` for a bare binary without a
-   bundle. Both centers get one identifier per session, so a session replaces its
-   own earlier banner, never another's. A user who declines the native prompt
-   gets no banners at all (no fallback). Both `osascript` paths (the bare binary
-   and the CLI `--notify`) pass title and body as argv after `--`, never spliced
-   into script text: without `--` a title starting with `-e` is an osascript
-   option and can run shell commands. The CLI has no per-session replacement. No
-   external notifier tool anywhere.
+   (no state file yet: record, don't announce). Delivery in the app is a route
+   (`Notifier.Route`), decided from `getNotificationSettings` after the
+   authorization request and read again every tick, so a flipped switch needs no
+   restart. Never decide it from the request's grant and error alone (facts
+   table). `native`: `UNUserNotificationCenter`, when allowed (any signature,
+   from a normal folder). `off`: switched off for CacheBar in System Settings, or
+   the prompt declined; respected, so nothing is posted through any route, and
+   the menu shows a line that opens CacheBar's page in System Settings (hidden
+   while CacheBar's own Notifications setting is off). `refused`: macOS denies
+   this copy the native route; `NSUserNotificationCenter` below macOS 27,
+   `osascript` from 27, where the menu says the banners are plain. `script`: a
+   bare binary without a bundle, `osascript`. Until macOS has answered
+   (`pending`, its prompt may be showing) posts are held, the newest per group,
+   and delivered once it has, unless held over 5 minutes ("5m left" is no longer
+   true then). Both centers get one identifier per session, so a session
+   replaces its own earlier banner, never another's; `osascript` banners don't.
+   Every `osascript` path (the app's and the CLI `--notify`) passes title and
+   body as argv after `--`, never spliced into script text: without `--` a title
+   starting with `-e` is an osascript option and can run shell commands. The CLI
+   has no per-session replacement. No external notifier tool anywhere.
+   `CacheBar --notifications` prints what macOS has on record.
+   Superseded: until 2026-12-10 the route came from the request's result alone
+   (`declined = !granted && error == nil`; any error meant "refused, use
+   `NSUserNotificationCenter`"). That misread a switched-off app as refused and
+   sent it to a fallback macOS 27 denies: nothing was posted and nothing said so
+   (found on GcloudBar, which shares this design; latent here only because
+   CacheBar happened to be allowed).
 9. **Settings precedence: argument > environment > Settings.** Arguments
    (`Arguments.swift`) are never saved. Settings live in the app's defaults
    (`com.michieltimmerman.cachebar`) and reach the script as `AI_CACHE_*`
@@ -121,6 +139,7 @@ mise run status     # ai-cache-bar.py --text on your real data
 ./ai-cache-bar.py --json | python3 -m json.tool   # inspect the full contract
 ./ai-cache-bar.py --calibrate                     # force plan + codex remeasure; prints {"plan","plan_fit","codex"}
 ~/Applications/CacheBar.app/Contents/MacOS/CacheBar --status   # the Python the app would use, then --text
+~/Applications/CacheBar.app/Contents/MacOS/CacheBar --notifications   # what macOS has on record for this copy (read-only)
 ```
 
 ## Testing without touching your real data
@@ -150,9 +169,13 @@ files, title cache). Everything is driven by a fixture HOME instead:
   Test hooks: `CACHEBAR_DEBUG=1` (one `python:`/`poll:`/`notify:`/`error:` line
   per event on stderr), `CACHEBAR_NO_BANNERS=1` (log, don't deliver),
   `CACHEBAR_TIME_SCALE=N` (poll N× as often), `CACHEBAR_SCRIPT`,
-  `CACHEBAR_PYTHON`, `CACHEBAR_TEST_NOTIFICATION=1`, `CACHEBAR_TEST_INBOX=FILE`
+  `CACHEBAR_PYTHON`, `CACHEBAR_TEST_NOTIFICATION=1`,
+  `CACHEBAR_TEST_NOTIFICATIONS=off|refused|native` (stands in for macOS's answer
+  about notifications, which a test can't set; the app then never asks macOS),
+  `CACHEBAR_TEST_INBOX=FILE`
   (actions read each tick: `refresh`, `test notification`, `sleep`, `wake`,
-  `unlock`, `click`, `check updates`, `compat`, `settings`),
+  `unlock`, `click`, `check updates`, `compat`, `settings`,
+  `notification settings`),
   `CACHEBAR_UPDATE_URL` (a `file://` release JSON) and `CACHEBAR_OPEN_DRY_RUN=1`
   (log pages instead of opening them). `tests/e2e.sh` runs offline by default
   (the update feed is a missing file). It and `tests/demo.sh` are the worked
@@ -235,7 +258,8 @@ files, title cache). Everything is driven by a fixture HOME instead:
 | The server's rate-limit verdict lands in transcripts | `quotaLimits {status, rateLimitType, resetsAt (epoch s), overageStatus, overageDisabledReason}`. `org_level_disabled` overage ⇒ 100% is a hard stop. |
 | `statusLine` is CLI-only | The desktop app ignores it; upstream request anthropics/claude-code#41456. |
 | `UNUserNotificationCenter` depends on **where the app lives, not its signature** | 2026-10-31, macOS 26: fresh-bundle-id probes requesting provisional authorization were granted, ad-hoc and Apple Development alike, from `~/Applications`, `~/Desktop`, `~/Downloads` and a repo's `.build` folder (launched with `open` or directly), and refused with `UNErrorDomain Code=1` ("Notifications are not allowed for this application") from `/private/tmp`. The installed Apple Development CacheBar logs `notifications: UNUserNotificationCenter`. Superseded beliefs: "an Apple Development certificate is enough" (August) and "only Developer ID builds" (the morning of 2026-10-31, from probes that happened to live under `/private/tmp`) were both **wrong**. Developer ID itself is untested. |
-| `NSUserNotificationCenter` works without authorization | Deprecated, but delivers from an ad-hoc or Apple Development signed bundle with no authorization request, shown as the posting app with its icon; a newer notification with the same `identifier` replaces the one still showing. The app's fallback wherever macOS refuses the native route. |
+| `requestAuthorization` can't tell "switched off" from "refused" | 2026-12-10, macOS 27.2.1, on GcloudBar (same notification design): with "Allow notifications" off for the app in System Settings (`getNotificationSettings` → `authorizationStatus == .denied`), `requestAuthorization` came back with no grant **and** an error. So an error does not mean macOS refuses this copy; only the settings tell the two apart, and the app reads them after the request and on every tick. Superseded (2026-10-31): "an error means macOS refuses the app this route; no error and no grant means the user said no". |
+| `NSUserNotificationCenter` works without authorization, but **not on macOS 27 next to `UNUserNotificationCenter`** | 2026-12-10, macOS 27.2.1, GcloudBar's unified log: usernoted denies the deprecated center to a process that has already talked to `UNUserNotificationCenter` ("Legacy client … connecting to modern client. You can't mix modern clients with legacy clients", then "Denying message 3"). Nothing is delivered and the app is told nothing. Asking for authorization is such talk, so the app uses this fallback only below macOS 27 (`Notifier.legacyUsable`) and `osascript` from 27. Whether the fallback still works on macOS 26 and older is **untested** since. Before (2026-10-31, superseded as a general fact): deprecated, but delivers from an ad-hoc or Apple Development signed bundle with no authorization request, shown as the posting app with its icon; a newer notification with the same `identifier` replaces the one still showing; "the app's fallback wherever macOS refuses the native route". |
 | `/usr/bin/python3` is a stub without the Command Line Tools | Running it opens the CLT install dialog instead of running anything. `xcode-select -p` fails without CLT and never prompts, so `Pythons.vet` checks it first and never runs the stub. |
 | Gatekeeper no longer lets right-click → Open bypass it (macOS 15+) | Un-notarized downloads need **System Settings → Privacy & Security → Open Anyway**, or `xattr -dr com.apple.quarantine`. Release notes say so whenever a build isn't notarized. |
 
@@ -337,7 +361,10 @@ calibration). Notify once per event, only while fresh (≤30 min).
   ad-hoc, never Apple Development, and does not notarize. `release.yml` stands
   down when the release already exists (the `--local` path created it).
 - Native notifications don't depend on the signature (see the facts table);
-  where macOS refuses them the app uses the `NSUserNotificationCenter` fallback.
+  where macOS refuses them the app uses the `NSUserNotificationCenter` fallback
+  below macOS 27 and `osascript` from 27 (superseded 2026-12-10: "the
+  `NSUserNotificationCenter` fallback" on every macOS). Switched off in System
+  Settings is not refused: nothing is posted, and the menu says so.
   Notification authorization is cached per bundle id (`CACHEBAR_BUNDLE_ID` for a
   fresh one).
 - `release.sh` refuses a dirty tree, a branch other than `main`, an existing tag,

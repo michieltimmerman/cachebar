@@ -139,7 +139,9 @@ new turn resets its countdown right away.
 
 The items are **Launch at login**, **Refresh now**, **Send test notification**,
 **Settings…** (⌘,) and **Quit CacheBar**, plus **CacheBar X is available…** when
-the update check found a newer release, and a warning line when the
+the update check found a newer release, **Notifications are off for CacheBar —
+open System Settings…** while macOS has them [switched off](#notifications), and
+a warning line when the
 [compatibility check](#compatibility-check) found a problem. The rows themselves
 can't be clicked; see [Why chats aren't clickable](#why-chats-arent-clickable).
 
@@ -159,16 +161,31 @@ Two notifications are not about a chat, and those can be clicked: a newer
 release (opens its release page) and a compatibility problem (opens Settings).
 Each is sent once, per version.
 
+**No banners?** macOS asks once whether CacheBar may notify you, in a banner
+that is easy to miss. While notifications are off for CacheBar it posts nothing,
+and its menu shows **Notifications are off for CacheBar — open System
+Settings…**, which takes you to the switch (**Allow notifications**). It notices
+the change within 15 seconds, without a restart. The line stays away while
+CacheBar's own **Notifications** setting is off.
+`CacheBar --notifications` prints what macOS has on record.
+
 How a banner is delivered:
 
 - `UNUserNotificationCenter`, with the usual permission prompt, whenever macOS
   allows it. That depends on where the app lives, not on how it's signed: ad-hoc
   releases and local builds get it from Applications, the Desktop, Downloads or a
-  build folder alike. Decline the prompt and CacheBar posts nothing.
+  build folder alike. Anything due while the prompt is still up is held and
+  delivered once you answer (dropped after 5 minutes, as its countdown would no
+  longer be true). Decline the prompt, or switch CacheBar off in System
+  Settings, and CacheBar posts nothing.
 - Where macOS refuses that route (seen for an app under `/private/tmp`:
   `UNErrorDomain Code=1`, "Notifications are not allowed for this application"),
-  CacheBar posts through the deprecated `NSUserNotificationCenter`, which asks for
-  no permission and still shows the banner as CacheBar, with its icon.
+  CacheBar posts through the deprecated `NSUserNotificationCenter` up to
+  macOS 26, which asks for no permission and still shows the banner as CacheBar,
+  with its icon. macOS 27 denies that center to an app that has asked for the
+  new one, so from macOS 27 these banners go through `osascript`: plain, not
+  clickable, and a chat's newer one doesn't replace its older one. The menu says
+  so.
 - A bare `swift run` binary has no app bundle for either, and uses `osascript`.
 
 **Send test notification** checks delivery end to end. The CLI's `--notify`
@@ -221,6 +238,8 @@ open -a CacheBar --args --warn-minutes 5 --max-rows 15
 Commands that print something and exit:
 - `--status`: the Python CacheBar would use, its settings, then
   `ai-cache-bar.py --text`;
+- `--notifications` (without `on` or `off`): whether macOS lets this copy of
+  CacheBar notify you (exit 1 when it doesn't);
 - `--compat`: the [compatibility check](#compatibility-check) on your data (exit 1
   on a problem);
 - `--version` and `--help`.
@@ -279,7 +298,8 @@ App only:
 | `CACHEBAR_NO_BANNERS=1` | log notifications (with `CACHEBAR_DEBUG`) but deliver none |
 | `CACHEBAR_TIME_SCALE=N` | poll N× as often (tests) |
 | `CACHEBAR_TEST_NOTIFICATION=1` | send one test notification a few seconds after launch |
-| `CACHEBAR_TEST_INBOX=FILE` | tests: actions read from FILE each tick (`refresh`, `test notification`, `sleep`, `wake`, `unlock`, `click`, `check updates`, `compat`, `settings`) |
+| `CACHEBAR_TEST_NOTIFICATIONS=off\|refused\|native` | tests: stand in for macOS's answer about notifications |
+| `CACHEBAR_TEST_INBOX=FILE` | tests: actions read from FILE each tick (`refresh`, `test notification`, `sleep`, `wake`, `unlock`, `click`, `check updates`, `compat`, `settings`, `notification settings`) |
 | `CACHEBAR_UPDATE_URL`, `CACHEBAR_OPEN_DRY_RUN=1` | tests: the release feed to check (a `file://` JSON works), and only log pages instead of opening them |
 | `CACHEBAR_BUNDLE_ID`, `CODESIGN_IDENTITY`, `VERSION`, `UNIVERSAL=1`, `SHARED=1` | build time (`packaging/build.sh`): bundle id, signing identity, version, universal binary; `SHARED=1` (dist, releases) refuses any identity but a Developer ID or ad-hoc |
 

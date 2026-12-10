@@ -337,6 +337,34 @@ inbox compat click
 eventually 3 "clicking opens Settings" has compat "settings window: visible true"
 stop compat
 
+scenario "notifications off in System Settings: the menu says so and offers the way there"
+# CACHEBAR_TEST_NOTIFICATIONS stands in for macOS's answer, which a test can't set.
+start notes-off CACHEBAR_TEST_NOTIFICATIONS=off -- --notifications on
+eventually 5 "macOS's no is noticed" has notes-off "notifications: off for CacheBar in System Settings"
+expect "  … and shown in the menu" logged notes-off "menu note: .*Notifications are off for CacheBar"
+inbox notes-off "notification settings"
+eventually 3 "the menu item opens CacheBar's page in System Settings" \
+    has notes-off "opening x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=$TEST_ID"
+stop notes-off
+
+scenario "notifications allowed: no line in the menu; refused by macOS: another route"
+start notes-native CACHEBAR_TEST_NOTIFICATIONS=native
+start notes-refused CACHEBAR_TEST_NOTIFICATIONS=refused
+eventually 5 "allowed: the native route" has notes-native "notifications: UNUserNotificationCenter"
+expect "  … with nothing to say in the menu" has notes-native "menu note: none"
+if [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 27 ]; then
+    # macOS 27 denies the old center to a process that has used the new one.
+    eventually 5 "refused, macOS 27 or newer: osascript" \
+        has notes-refused "notifications: osascript (native refused: test)"
+    expect "  … and the menu says its banners are plain" \
+        logged notes-refused "menu note: .*macOS refuses CacheBar's notifications here"
+else
+    eventually 5 "refused, macOS 26 or older: NSUserNotificationCenter" \
+        has notes-refused "notifications: NSUserNotificationCenter (native refused: test)"
+    expect "  … with nothing to say in the menu" has notes-refused "menu note: none"
+fi
+stop notes-native notes-refused
+
 scenario "quitting ends a running --calibrate"
 fake calhang 'import json, os, sys, time
 here = os.path.dirname(os.path.abspath(sys.argv[0]))
@@ -530,6 +558,13 @@ expect "  … naming it, with the usage" bash -c "grep -q 'unknown option --no-s
 expect "--warn-minutes 0: exit 2" test $? -eq 2
 (run_app cli -- --notifications maybe) > /dev/null 2>&1
 expect "--notifications maybe: exit 2" test $? -eq 2
+# Without on|off it is the command. What macOS answers depends on this Mac, so
+# only the shape is checked; it reads the settings and never brings up the prompt.
+out=$(run_app cli -- --notifications 2>&1)
+rc=$?
+expect "--notifications alone: what macOS has on record for this copy" grep -qF "($TEST_ID)" <<< "$out"
+expect "  … with its answer" grep -q "^notifications: " <<< "$out"
+expect "  … exit 0 (allowed) or 1 (not)" test "$rc" -le 1
 (run_app cli -- --python /nonexistent/python3) > /dev/null 2>&1
 expect "--python with a path that isn't there: exit 2" test $? -eq 2
 # --text under the script's pinned clock, as --status should show it.

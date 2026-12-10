@@ -66,7 +66,8 @@ plutil -replace CFBundleVersion -string "$BUILD" "$APP/Contents/Info.plist"
 # ad-hoc and Apple Development builds alike when they run from a normal folder such
 # as ~/Applications, and refuses it under /private/tmp ("UNErrorDomain Code=1:
 # Notifications are not allowed for this application"), where the app falls back
-# to the deprecated NSUserNotificationCenter (no terminal-notifier needed).
+# to the deprecated NSUserNotificationCenter (osascript from macOS 27; no
+# terminal-notifier needed).
 IDENTITY="${CODESIGN_IDENTITY:-}"
 WANTED='Developer ID Application|Apple Development'
 [ "${SHARED:-}" = 1 ] && WANTED='Developer ID Application'

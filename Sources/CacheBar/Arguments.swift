@@ -26,7 +26,7 @@ struct Overrides {
 
 struct Arguments {
     enum Command: Equatable {
-        case run, help, version, status, compat
+        case run, help, version, status, notifications, compat
     }
 
     var command = Command.run
@@ -51,18 +51,20 @@ struct Arguments {
         }
         return """
         Usage: CacheBar [options]
-               CacheBar --status | --compat | --version | --help
+               CacheBar --status | --notifications | --compat | --version | --help
 
         Settings for this run (they win over the environment and the Settings window,
         and are not saved):
         \(lines.joined(separator: "\n"))
 
         Commands:
-          --status   the Python CacheBar would use, then ai-cache-bar.py --text
-          --compat   whether your chats' files still have what CacheBar reads
-                     (ai-cache-bar.py --compat; exit 1 on a problem)
-          --version  print the version
-          --help     this text
+          --status         the Python CacheBar would use, then ai-cache-bar.py --text
+          --notifications  (without on|off) whether macOS lets this copy of CacheBar
+                           notify you; exit 1 when it doesn't
+          --compat         whether your chats' files still have what CacheBar reads
+                           (ai-cache-bar.py --compat; exit 1 on a problem)
+          --version        print the version
+          --help           this text
 
         Environment: CACHEBAR_PYTHON, CACHEBAR_SCRIPT and the script's AI_CACHE_*
         variables (README.md → Configuration).
@@ -99,7 +101,14 @@ struct Arguments {
             case "--status": a.command = .status
             case "--compat": a.command = .compat
             case "--python": a.overrides.python = try path(value(), arg)
-            case "--notifications": a.overrides.notifications = try bool(value(), arg)
+            case "--notifications":
+                // With on|off it is this run's setting; alone, the command that
+                // prints what macOS has on record.
+                if inline == nil, rest.first.map({ $0.hasPrefix("-") }) ?? true {
+                    a.command = .notifications
+                } else {
+                    a.overrides.notifications = try bool(value(), arg)
+                }
             case "--check-updates": a.overrides.checkUpdates = try bool(value(), arg)
             case "--warn-minutes": a.overrides.warnMinutes = try count(value(), arg)
             case "--max-rows": a.overrides.maxRows = try count(value(), arg)
