@@ -15,6 +15,9 @@ on:
     branches: [main]
     paths: [ai-cache-bar.py, .github/workflows/upstream-compat.yml]
 
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: macos-15

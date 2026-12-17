@@ -26,7 +26,7 @@ Prompt cache · 6 warm / 10 recent
 🔥  Refactor parser tests  ·  52m left · 384k
 🟡  Benchmark JSON encoder  ·  maybe still warm (~50%) · idle 25m · 23% hit
 🔴  codex inventory@main  ·  likely evicted — idle 1h40m · 83% hit
-❄️  Tune flaky integration test  ·  cold 2h10m — rewrites 217k
+❄️  Tune flaky integration test  ·  cold 2h10m — rewrites 217k, unless idle compaction ran
 ──────────────────────────────
 compacting 7 chats ≈ 6.1% of the 5h limit · 72% left
 1 cold → 3.4pp of it; reopening one before it chills makes it free
@@ -125,6 +125,19 @@ Command Line Tools; otherwise invoke it with another python3.
 | 🧹 | compacted since its last turn: the summary isn't cached until the next turn |
 | 🟢 🟡 🔴 | codex, estimated (see [codex](#also-here-codex)) |
 
+**"unless idle compaction ran"** on a cold row: Claude Code summarizes a chat by
+itself when it has sat idle for about an hour, and resumes from that summary on
+your next message instead of rewriting everything (its `idleCompaction` setting,
+on by default). It covers only chats on the 1-hour cache from 200,000 tokens
+(`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`), and only when the chat's process was
+still running and the Mac awake around minute 54. CacheBar knows the first two,
+not the last, so it marks the chats that are covered and can't say whether it
+happened. On the author's Mac it had run for about one in four such chats, and
+the next turn then still wrote about 50k tokens. Chats under the threshold
+always pay the full rewrite. Nothing outside a chat can make it compact:
+CacheBar cannot do it for you (see
+[Why chats aren't clickable](#why-chats-arent-clickable)).
+
 Below the rows, the budget: what compacting every open Claude chat would cost
 against the five-hour limit, how much of the limit is left, and how much of the
 cost comes from cold chats. It adds "(usage as of 2h ago)" when the newest plan
@@ -135,15 +148,25 @@ time).
 
 The menu reads your chats every 15 seconds, and at once when a chat's transcript
 changes (an FSEvents watch on `~/.claude/projects` and `~/.codex/sessions`), so a
-new turn resets its countdown right away.
+new turn resets its countdown right away. A chat that is streaming writes many
+times a second; those reads stay 2 seconds apart, and the last write still gets
+one.
 
 The items are **Launch at login**, **Refresh now**, **Send test notification**,
 **Settings…** (⌘,) and **Quit CacheBar**, plus **CacheBar X is available…** when
-the update check found a newer release, **Notifications are off for CacheBar —
-open System Settings…** while macOS has them [switched off](#notifications), and
-a warning line when the
-[compatibility check](#compatibility-check) found a problem. The rows themselves
-can't be clicked; see [Why chats aren't clickable](#why-chats-arent-clickable).
+the update check found a newer release, and a warning line when the
+[compatibility check](#compatibility-check) found a problem. One line says when
+notifications can't arrive as they should (see [Notifications](#notifications)):
+- **Notifications are off for CacheBar — open System Settings…** while macOS has
+  them switched off;
+- **Notifications for CacheBar aren't allowed yet — open System Settings…** while
+  macOS has no answer on record;
+- **macOS refuses CacheBar's notifications here: plain banners that can't be
+  clicked** where macOS 27 or newer refuses the native route.
+
+These lines stay away while CacheBar's own **Notifications** setting is off. The
+rows themselves can't be clicked; see
+[Why chats aren't clickable](#why-chats-arent-clickable).
 
 ## Notifications
 
@@ -155,11 +178,16 @@ and never for codex estimates. Turn them off in Settings or with
 
 Chats that went cold while the Mac slept are recorded on wake, not announced:
 CacheBar pauses its polls at sleep and treats the wake like a launch. An unlock
-without sleep only refreshes the menu.
+without sleep only refreshes the menu. A longer **Look back** works the same
+way: the chats it brings in were already cold, so they are recorded, not
+announced.
 
 Two notifications are not about a chat, and those can be clicked: a newer
 release (opens its release page) and a compatibility problem (opens Settings).
-Each is sent once, per version.
+Both follow CacheBar's **Notifications** setting; the menu item for a newer
+release shows either way. Each is sent once per version, and counts as sent only
+once it was posted: with notifications off, it comes at the first check after
+they are on again.
 
 **No banners?** macOS asks once whether CacheBar may notify you, in a banner
 that is easy to miss. While notifications are off for CacheBar it posts nothing,
@@ -176,16 +204,19 @@ How a banner is delivered:
   releases and local builds get it from Applications, the Desktop, Downloads or a
   build folder alike. Anything due while the prompt is still up is held and
   delivered once you answer (dropped after 5 minutes, as its countdown would no
-  longer be true). Decline the prompt, or switch CacheBar off in System
-  Settings, and CacheBar posts nothing.
+  longer be true). If macOS comes back with no answer on record, CacheBar keeps
+  holding them, the menu shows **Notifications for CacheBar aren't allowed yet —
+  open System Settings…**, and it reads the settings again every 15 seconds.
+  Decline the prompt, or switch CacheBar off in System Settings, and CacheBar
+  posts nothing.
 - Where macOS refuses that route (seen for an app under `/private/tmp`:
   `UNErrorDomain Code=1`, "Notifications are not allowed for this application"),
   CacheBar posts through the deprecated `NSUserNotificationCenter` up to
   macOS 26, which asks for no permission and still shows the banner as CacheBar,
   with its icon. macOS 27 denies that center to an app that has asked for the
-  new one, so from macOS 27 these banners go through `osascript`: plain, not
-  clickable, and a chat's newer one doesn't replace its older one. The menu says
-  so.
+  new one, so from macOS 27 these banners go through `osascript`. The menu says
+  they are plain and can't be clicked. A chat's newer `osascript` banner also
+  doesn't replace its older one.
 - A bare `swift run` binary has no app bundle for either, and uses `osascript`.
 
 **Send test notification** checks delivery end to end. The CLI's `--notify`
@@ -206,7 +237,8 @@ always uses `osascript`, so its banners don't replace each other per chat.
   it found, and **Check again**.
 - **Updates**: **Check for updates daily** (default on), the last result, and
   **Check now**. It asks GitHub for the latest release and nothing else: nothing
-  is downloaded or installed.
+  is downloaded or installed. A check that failed (offline at login, say) is
+  tried again after an hour, not the next day.
 - **Launch at login**, and the version.
 
 Settings are saved in the app's defaults (`com.michieltimmerman.cachebar`, keys
@@ -239,7 +271,8 @@ Commands that print something and exit:
 - `--status`: the Python CacheBar would use, its settings, then
   `ai-cache-bar.py --text`;
 - `--notifications` (without `on` or `off`): whether macOS lets this copy of
-  CacheBar notify you (exit 1 when it doesn't);
+  CacheBar notify you (exit 1 when it doesn't, or doesn't answer within 10
+  seconds; exit 0 for a bare binary, which uses `osascript`);
 - `--compat`: the [compatibility check](#compatibility-check) on your data (exit 1
   on a problem);
 - `--version` and `--help`.
@@ -284,6 +317,7 @@ on top.
 | `AI_CACHE_7D_PER_PCT` | *(1500000 scaled like the 5h divisor)* | Same for the seven-day limit (much less certain) |
 | `AI_CACHE_COMPACT_OUT` | `4000` | Assumed summary size of one compaction |
 | `AI_CACHE_REWRITE_MIN` | `25000` | Smallest prefix rewrite worth a cold-tax notification |
+| `AI_CACHE_IDLE_COMPACT_MIN` | *(from `~/.claude/settings.json` and `settings.local.json`, else 200000)* | Context size from which Claude Code's idle compaction covers a chat; `0` never marks one. Unset, CacheBar follows `idleCompaction`, `autoCompactEnabled`, `DISABLE_AUTO_COMPACT` and `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` in your own Claude Code settings |
 | `AI_CACHE_CODEX_TTL_SECONDS` | *(self-calibrated)* | Override the measured codex reliably-warm window |
 | `AI_CACHE_NOW` | *(real clock)* | Pin the clock (epoch seconds), for tests and demo data |
 | `AI_CACHE_INLINE_FIT` | `1` | `0`: never remeasure a stale calibration inline, only on `--calibrate` (the app sets this for its polls) |
@@ -294,12 +328,12 @@ App only:
 |---|---|
 | `CACHEBAR_PYTHON` | python3 to run the script with (as `--python` / Settings) |
 | `CACHEBAR_SCRIPT` | script to poll instead of the bundled copy |
-| `CACHEBAR_DEBUG=1` | one line per event on stderr: `python:`, `poll:`, `notify:`, `error:` |
-| `CACHEBAR_NO_BANNERS=1` | log notifications (with `CACHEBAR_DEBUG`) but deliver none |
-| `CACHEBAR_TIME_SCALE=N` | poll N× as often (tests) |
+| `CACHEBAR_DEBUG=1` | one line per event on stderr: `python:`, `vet:`, `script:`, `poll:`, `watch:`, `calibrate:`, `compat:`, `update check`, `notify:` (what is posted), `notifications:` (the route, and what is held, dropped or not posted), `deliver:`, `menu note:`, `click:`, `opening`, `sleep:`, `wake:`, `unlock:`, `inbox:`, `settings window:`, `error:` |
+| `CACHEBAR_NO_BANNERS=1` | log each delivery as `deliver: <route>: <title>` (with `CACHEBAR_DEBUG`) instead of making it |
+| `CACHEBAR_TIME_SCALE=N` | poll N× as often (tests); the other intervals shrink with it |
 | `CACHEBAR_TEST_NOTIFICATION=1` | send one test notification a few seconds after launch |
-| `CACHEBAR_TEST_NOTIFICATIONS=off\|refused\|native` | tests: stand in for macOS's answer about notifications |
-| `CACHEBAR_TEST_INBOX=FILE` | tests: actions read from FILE each tick (`refresh`, `test notification`, `sleep`, `wake`, `unlock`, `click`, `check updates`, `compat`, `settings`, `notification settings`) |
+| `CACHEBAR_TEST_NOTIFICATIONS=off\|refused\|native\|pending\|unanswered` | tests: stand in for macOS's answer about notifications |
+| `CACHEBAR_TEST_INBOX=FILE` | tests: actions read from FILE each tick (`refresh`, `test notification`, `sleep`, `wake`, `unlock`, `click`, `check updates`, `compat`, `settings`, `notification settings`, and `notifications <answer>`, which changes macOS's stand-in answer while the app runs) |
 | `CACHEBAR_UPDATE_URL`, `CACHEBAR_OPEN_DRY_RUN=1` | tests: the release feed to check (a `file://` JSON works), and only log pages instead of opening them |
 | `CACHEBAR_BUNDLE_ID`, `CODESIGN_IDENTITY`, `VERSION`, `UNIVERSAL=1`, `SHARED=1` | build time (`packaging/build.sh`): bundle id, signing identity, version, universal binary; `SHARED=1` (dist, releases) refuses any identity but a Developer ID or ad-hoc |
 
@@ -451,6 +485,14 @@ safe.) Both chat routes in the app were tried:
   **clones the chat**; in testing it also migrated the transcript to a different
   project directory and stripped its thinking blocks on disk. Don't.
 
+For the same reason CacheBar can't compact a chat for you before it goes cold.
+`claude -p --resume <id> "/compact"` does write a compaction into the transcript,
+but the process that has the chat open keeps its own copy in memory and carries
+on from that, so the two diverge. Hooks can only watch or block a compaction,
+and no deep link or setting triggers one after N idle minutes. What does work is
+Claude Code's own idle compaction (above), a `/compact` you type yourself, or one
+sent over Remote Control.
+
 ## Layout
 
 | Path | What it is |
@@ -486,7 +528,18 @@ mise run dist       # dist/CacheBar.zip: universal, ad-hoc unless CODESIGN_IDENT
   after an intended change; `PYTHON=…` picks the interpreter.
 - **`tests/e2e.sh`** runs the real app binary against a fixture HOME, polling 30×
   faster, offline (the update check reads a local file) and driven through a test
-  inbox file for what a script can't do: clicking a notification, sleep and wake.
+  inbox file for what a script can't do: clicking a notification, sleep and wake,
+  flipping the switch in System Settings. It covers:
+  - notifications as chats expire, go cold and pay the cold tax, and none on wake
+    for what changed while asleep;
+  - polls on transcript writes, kept 2 seconds apart;
+  - the update check (announced once, clicked, retried within the hour after a
+    failure) and the compatibility notice;
+  - the notification routes: switched off (nothing posted, the menu line, on again
+    while running), no answer yet (held, then delivered or dropped as stale),
+    allowed, and refused by macOS;
+  - Python discovery, a Python that vanishes mid-run, failing and hung scripts,
+    lenient decoding, and the command line.
 - **CI**: `.github/workflows/ci.yml` builds a universal app, runs its `--status`
   and `--compat` self-checks on a fixture HOME, and runs both suites on every push
   to `main` and every pull request. `.github/workflows/upstream-compat.yml` runs

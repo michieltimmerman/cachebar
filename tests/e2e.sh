@@ -295,8 +295,16 @@ echo '{}' >> "$ALL/watch/home/.claude/projects/demo/sess/subagents/agent-1.jsonl
 sleep 1.5
 expect "a subagent transcript doesn't trigger one" count_is watch "poll: " "$polls"
 add_rewrite watch
-eventually 3 "a chat's transcript does" count_above watch "poll: " "$polls"
+eventually 5 "a chat's transcript does" count_above watch "poll: " "$polls"
 expect "  … and says why" has watch "watch: 1 transcript changed"
+# A chat that is streaming writes many times a second.
+sleep 2.5
+polls=$(count watch "poll: ")
+chat=$(grep -l '"customTitle":"Tune flaky integration test"' "$ALL/watch"/home/.claude/projects/*/*.jsonl)
+for _ in 1 2 3 4 5 6 7 8; do touch "$chat"; sleep 0.25; done
+sleep 0.5
+n=$(($(count watch "poll: ") - polls))
+expect "eight writes in 2 s: polls stay 2 s apart ($n polls, not one per write)" test "$n" -ge 1 -a "$n" -le 3
 stop watch
 
 scenario "update check: a newer release is announced once; clicking opens its page"
@@ -321,6 +329,21 @@ eventually 6 "--check-updates off: polls" logged update-off "poll: "
 sleep 1
 expect "  … but never checks" not logged update-off "update check"
 stop update update-off
+# 600x: the hourly retry comes after 6 s.
+for k in lastUpdateCheck latestVersion latestPage updateNotified; do defaults delete "$TEST_ID" "$k" > /dev/null 2>&1; done
+mkdir -p "$ALL/update-retry"
+start update-retry CACHEBAR_TIME_SCALE=600 CACHEBAR_UPDATE_URL="file://$ALL/update-retry/release.json" \
+    -- --notifications off
+eventually 5 "no answer (offline at login): the check fails" logged update-retry "update check failed"
+expect "  … and is not counted as today's check" bash -c "! defaults read '$TEST_ID' lastUpdateCheck > /dev/null 2>&1"
+cp "$ALL/update/release.json" "$ALL/update-retry/release.json"
+eventually 12 "  … and is tried again within the hour, not the next day" logged update-retry "update check: latest 99.0.0"
+expect "  … which is today's check" bash -c "defaults read '$TEST_ID' lastUpdateCheck > /dev/null 2>&1"
+expect "  … with --notifications off the newer release brings no banner" not notified update-retry "CacheBar 99.0.0"
+expect "  … and is not marked as announced, for when they are on again" \
+    bash -c "! defaults read '$TEST_ID' updateNotified > /dev/null 2>&1"
+stop update-retry
+for k in lastUpdateCheck latestVersion latestPage updateNotified; do defaults delete "$TEST_ID" "$k" > /dev/null 2>&1; done
 
 scenario "compatibility: a tool update that drops a field is named once; click for Settings"
 fixture compat
@@ -345,7 +368,39 @@ expect "  … and shown in the menu" logged notes-off "menu note: .*Notification
 inbox notes-off "notification settings"
 eventually 3 "the menu item opens CacheBar's page in System Settings" \
     has notes-off "opening x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=$TEST_ID"
+inbox notes-off "test notification"
+eventually 3 "a notification meanwhile is not posted through any route" \
+    has notes-off 'notifications: not posted, they are off: "CacheBar test notification"'
+inbox notes-off "notifications native"
+eventually 3 "switched on in System Settings while running: the menu line goes" has notes-off "menu note: none"
+inbox notes-off "test notification"
+eventually 3 "  … and notifications are delivered" has notes-off "deliver: UNUserNotificationCenter: CacheBar test notification"
 stop notes-off
+start notes-off-quiet CACHEBAR_TEST_NOTIFICATIONS=off -- --notifications off
+eventually 5 "with CacheBar's own Notifications setting off the menu has no such line" \
+    has notes-off-quiet "(hidden: CacheBar's Notifications setting is off)"
+stop notes-off-quiet
+
+scenario "macOS hasn't answered yet: notifications are held, then delivered or dropped as stale"
+# The 5 minutes a held notification stays true are 10 s at 30x, so the one that
+# must be delivered has room on a busy Mac, and 1 s at 300x for the stale one.
+start notes-pending CACHEBAR_TIME_SCALE=30 CACHEBAR_TEST_NOTIFICATIONS=pending
+start notes-stale CACHEBAR_TIME_SCALE=300 CACHEBAR_TEST_NOTIFICATIONS=unanswered
+eventually 5 "no answer on record: the menu says notifications aren't allowed yet" \
+    logged notes-stale "menu note: .*Notifications for CacheBar aren't allowed yet"
+inbox notes-pending "test notification"
+inbox notes-stale "test notification"
+eventually 3 "a notification is held" has notes-pending 'notifications: held "CacheBar test notification"'
+eventually 3 "  … in both" has notes-stale 'notifications: held "CacheBar test notification"'
+inbox notes-pending "notifications native"
+eventually 3 "allowed right away: it is delivered" \
+    has notes-pending "deliver: UNUserNotificationCenter: CacheBar test notification"
+sleep 2
+inbox notes-stale "notifications native"
+eventually 3 "allowed after more than 5 minutes: dropped" \
+    has notes-stale 'notifications: dropped "CacheBar test notification"'
+expect "  … not delivered late" not logged notes-stale "deliver: "
+stop notes-pending notes-stale
 
 scenario "notifications allowed: no line in the menu; refused by macOS: another route"
 start notes-native CACHEBAR_TEST_NOTIFICATIONS=native
@@ -563,8 +618,12 @@ expect "--notifications maybe: exit 2" test $? -eq 2
 out=$(run_app cli -- --notifications 2>&1)
 rc=$?
 expect "--notifications alone: what macOS has on record for this copy" grep -qF "($TEST_ID)" <<< "$out"
-expect "  … with its answer" grep -q "^notifications: " <<< "$out"
-expect "  … exit 0 (allowed) or 1 (not)" test "$rc" -le 1
+if grep -q "^notifications: allowed" <<< "$out"; then
+    expect "  … allowed: exit 0" test "$rc" -eq 0
+else
+    expect "  … not allowed, with macOS's answer: exit 1" \
+        bash -c "test $rc -eq 1 && grep -Eq '^notifications: (off|not asked yet|unknown)' <<< \"\$1\"" _ "$out"
+fi
 (run_app cli -- --python /nonexistent/python3) > /dev/null 2>&1
 expect "--python with a path that isn't there: exit 2" test $? -eq 2
 # --text under the script's pinned clock, as --status should show it.

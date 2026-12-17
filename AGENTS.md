@@ -50,36 +50,50 @@ correct it in place and keep what was believed before, marked superseded.
    other than a chat are fine and go through `NoteAction` (`update`: the release
    page; `settings`: the Settings window; `notifications`: CacheBar's page in
    System Settings → Notifications, from the menu's line while notifications are
-   off). Superseded: until 2026-11-27 this rule
+   off or not allowed yet). Superseded: until 2026-11-27 this rule
    read "Nothing is clickable", which also ruled out the update notification.
 7. **Known ≠ estimated, and the UI must say which.** Claude's TTL tier is
    recorded per turn in the transcript → deterministic 🔥/⚠️/❄️ states, exact
    countdowns, notifications. Codex's TTL is a measured estimate → traffic light
    🟢/🟡/🔴, `~` prefixes, the measured odds shown in the uncertain zone, and
    **never** notifications (`ttl_estimate` gates them out in both halves).
+   The same goes for Claude Code's own idle compaction: that it *covers* a chat
+   (`idle_compact`: 1-hour tier, context at or over the threshold) is known;
+   whether it *ran* is not, so cold rows and the cold notification say "unless
+   idle compaction ran" and the budget still counts the full rewrite.
 8. **Notification shape and delivery.** The chat title is the headline (macOS
    banners give one bold line, ~35 chars; a `"Cache expiring:"` prefix pushes
    real titles out); the state goes in the body. Fire on **transitions only**.
    The app seeds its in-memory maps on the first poll so launch never floods,
-   and again on wake: polls pause at `willSleep`, and `didWake` records what
-   changed while asleep instead of announcing it (a poll that started before the
-   wake never becomes the baseline). An unlock without sleep only refreshes. The
+   and again on wake and on a Look-back change: polls pause at `willSleep`, and
+   `didWake` records what changed while asleep instead of announcing it; a longer
+   look-back records the already-cold chats it brings in. In both cases a poll
+   that started before the wake or the change never becomes the baseline
+   (`seedFrom`). An unlock without sleep only refreshes. The
    CLI keeps `~/.claude/.ai-cache-bar-state.json` and seeds it on its first run
    (no state file yet: record, don't announce). Delivery in the app is a route
    (`Notifier.Route`), decided from `getNotificationSettings` after the
-   authorization request and read again every tick, so a flipped switch needs no
-   restart. Never decide it from the request's grant and error alone (facts
-   table). `native`: `UNUserNotificationCenter`, when allowed (any signature,
-   from a normal folder). `off`: switched off for CacheBar in System Settings, or
-   the prompt declined; respected, so nothing is posted through any route, and
-   the menu shows a line that opens CacheBar's page in System Settings (hidden
-   while CacheBar's own Notifications setting is off). `refused`: macOS denies
+   authorization request and read again every tick, also while `pending` or
+   `unanswered`, so a flipped switch needs no restart. Never decide it from the
+   request's grant and error alone (facts table). `native`:
+   `UNUserNotificationCenter`, when allowed (any signature, from a normal
+   folder). `off`: only when macOS has a denial on record
+   (`authorizationStatus == .denied`: switched off for CacheBar in System
+   Settings, or the prompt declined); respected, so nothing is posted through any
+   route, and the menu shows a line that opens CacheBar's page in System
+   Settings. `unanswered`: the request came back with no grant, no recorded
+   denial and no error; posts are held as while `pending`, and the menu says
+   notifications aren't allowed yet, with the same link. `refused`: macOS denies
    this copy the native route; `NSUserNotificationCenter` below macOS 27,
    `osascript` from 27, where the menu says the banners are plain. `script`: a
-   bare binary without a bundle, `osascript`. Until macOS has answered
-   (`pending`, its prompt may be showing) posts are held, the newest per group,
-   and delivered once it has, unless held over 5 minutes ("5m left" is no longer
-   true then). Both centers get one identifier per session, so a session
+   bare binary without a bundle, `osascript`. The menu lines are hidden while
+   CacheBar's own Notifications setting is off. Until macOS has answered
+   (`pending`, its prompt may be showing, or `unanswered`) posts are held, the
+   newest per group, and delivered once it has, unless held over 5 minutes ("5m
+   left" is no longer true then). `post` returns false when a notification was
+   dropped because notifications are `off`, so a once-only notice (rule 15, the
+   compatibility notice) is remembered as announced only once it was posted.
+   Both centers get one identifier per session, so a session
    replaces its own earlier banner, never another's; `osascript` banners don't.
    Every `osascript` path (the app's and the CLI `--notify`) passes title and
    body as argv after `--`, never spliced into script text: without `--` a title
@@ -92,6 +106,12 @@ correct it in place and keep what was believed before, marked superseded.
    sent it to a fallback macOS 27 denies: nothing was posted and nothing said so
    (found on GcloudBar, which shares this design; latent here only because
    CacheBar happened to be allowed).
+   Superseded: until 2026-12-11 a request with no grant, no error and no
+   recorded denial was routed `off` ("the prompt was declined"), so posts were
+   dropped where the README promised they were held until you answer; the
+   settings were not read again while `pending`; and a poll already running when
+   the Look-back changed could become the baseline, which announced chats the
+   longer look-back brought in as having just gone cold.
 9. **Settings precedence: argument > environment > Settings.** Arguments
    (`Arguments.swift`) are never saved. Settings live in the app's defaults
    (`com.michieltimmerman.cachebar`) and reach the script as `AI_CACHE_*`
@@ -99,7 +119,8 @@ correct it in place and keep what was believed before, marked superseded.
    script's default clears the setting, so the script's own default applies.
 10. **JSON contract:** `--json` emits `{"sessions": [...], "budget": {...}}`;
     the Swift decoder falls back to a bare array for older scripts. Don't break
-    either shape. Rows carry `ttl`; the budget carries `calibration`
+    either shape. Rows carry `ttl` and, for claude, `idle_compact` (the Swift
+    side treats a missing one as false); the budget carries `calibration`
     (`source`, `windows`, `per_pct_5h`), which the golden contract checks pin.
 11. **Deterministic output.** Everything time-relative reads `clock()`
     (`AI_CACHE_NOW` pins it); transcripts are sorted before use; `pct_int` rounds
@@ -122,12 +143,24 @@ correct it in place and keep what was believed before, marked superseded.
     against the newest npm builds of Claude Code and Codex.
 15. **The app checks for updates, never installs them.** Daily, the GitHub
     release API's `latest`, announced once per version (`updateNotified`).
+    `lastUpdateCheck` is stamped only by a check that succeeded; one that failed
+    (offline at login) is tried again after an hour (`updateRetryEvery`). The
+    banner follows CacheBar's Notifications setting, like the compatibility
+    notice; the menu item shows the release either way. `updateNotified` is set
+    only once the banner was posted, so with notifications off the release is
+    announced at the first check after they are on again.
     Sparkle stays out until releases are Developer ID signed and notarized.
+    Superseded: until 2026-12-11 the stamp was written before the check, so a
+    failed check waited a day; the banner ignored the Notifications setting; and
+    a version counted as announced even when the banner was dropped.
 16. **Polling is the clock, FSEvents is a shortcut.** `ChatWatcher` refreshes
     when a non-subagent `.jsonl` under `~/.claude/projects` or
-    `~/.codex/sessions` changes. State still changes with time alone, so the
-    15 s poll stays. The script never writes under those folders (the e2e suite
-    checks), or the watch would loop.
+    `~/.codex/sessions` changes, at most once per 2 s (`watchGap`, from the start
+    of the last poll): a streaming chat writes many times a second. The last
+    write of a burst still gets its poll. State still changes with time alone,
+    so the 15 s poll stays. The script never writes under those folders (the e2e
+    suite checks), or the watch would loop. Superseded: until 2026-12-11 every
+    write asked for a poll.
 
 ## Commands
 
@@ -166,16 +199,26 @@ files, title cache). Everything is driven by a fixture HOME instead:
   broken calibration path even when the goldens are rewritten.
 - **The app.** It takes its home from `$HOME`, so the same fixture works for it
   (its Settings still come from your real defaults).
-  Test hooks: `CACHEBAR_DEBUG=1` (one `python:`/`poll:`/`notify:`/`error:` line
-  per event on stderr), `CACHEBAR_NO_BANNERS=1` (log, don't deliver),
-  `CACHEBAR_TIME_SCALE=N` (poll N× as often), `CACHEBAR_SCRIPT`,
+  Test hooks: `CACHEBAR_DEBUG=1` (one line per event on stderr: `python:`,
+  `vet:`, `script:`, `poll:`, `watch:`, `calibrate:`, `compat:`,
+  `update check`, `notify:`, `notifications:`, `deliver:`, `menu note:`,
+  `click:`, `opening`, `sleep:`, `wake:`, `unlock:`, `inbox:`,
+  `settings window:`, `error:`; `menu note:` adds "(hidden: CacheBar's
+  Notifications setting is off)" when that applies), `CACHEBAR_NO_BANNERS=1`
+  (each delivery is logged as `deliver: <route>: <title>` instead of made, and
+  macOS is never asked; `notifications: held …`, `notifications: not posted,
+  they are off: …` and `notifications: dropped …` still show the route's
+  decisions), `CACHEBAR_TIME_SCALE=N` (poll N× as often; the watch gap, the
+  5-minute hold and the update intervals shrink with it), `CACHEBAR_SCRIPT`,
   `CACHEBAR_PYTHON`, `CACHEBAR_TEST_NOTIFICATION=1`,
-  `CACHEBAR_TEST_NOTIFICATIONS=off|refused|native` (stands in for macOS's answer
-  about notifications, which a test can't set; the app then never asks macOS),
+  `CACHEBAR_TEST_NOTIFICATIONS=off|refused|native|pending|unanswered` (stands in
+  for macOS's answer about notifications, which a test can't set; the app then
+  never asks macOS),
   `CACHEBAR_TEST_INBOX=FILE`
   (actions read each tick: `refresh`, `test notification`, `sleep`, `wake`,
   `unlock`, `click`, `check updates`, `compat`, `settings`,
-  `notification settings`),
+  `notification settings`, `notifications <answer>`: the stand-in answer
+  changes while the app runs, as a flipped switch would),
   `CACHEBAR_UPDATE_URL` (a `file://` release JSON) and `CACHEBAR_OPEN_DRY_RUN=1`
   (log pages instead of opening them). `tests/e2e.sh` runs offline by default
   (the update feed is a missing file). It and `tests/demo.sh` are the worked
@@ -237,6 +280,17 @@ files, title cache). Everything is driven by a fixture HOME instead:
 - **Never sign a release with an Apple Development certificate.** Its signature
   carries the developer's personal Apple ID into every download, and it gains
   nothing over ad-hoc (no notarization, no native notifications).
+- **Never compact a chat from outside it.** `claude -p --resume <id> "/compact"`
+  (and the SDK equivalent) appends a `compact_boundary` to the transcript, but a
+  live process that has the chat open keeps its in-memory history: its next turn
+  ignores the compaction and the chain forks (the docs warn that two writers on
+  one transcript lose messages). No deep link, hook (PreCompact/PostCompact only
+  watch or block) or documented setting triggers a compaction after N idle
+  minutes, and a cross-session message is an ordinary turn, which on a cold chat
+  pays the full rewrite. The routes that are safe run in the owning process:
+  Claude Code's idle compaction, `/compact` typed by the user, or sent over
+  Remote Control. Established 2026-12-17 from the docs and the 2.1.347 bundle;
+  `-p --resume` against a live desktop chat was deliberately not tried.
 - Codex `session_meta` has its `type` at the **top level** of the line;
   `token_count` has it **nested** under `payload.type`. Handle both; they
   coexist in the same file.
@@ -257,8 +311,9 @@ files, title cache). Everything is driven by a fixture HOME instead:
 | Plan usage is sampled locally, **only while the desktop app is open** | `~/Library/Application Support/Claude/plan-usage-history.json`: `{"version", "samples": [{"t": epoch_ms, "org", "u": {"fh": pct, "sd": pct}}]}`, five-hour / seven-day limits as whole percentages, ~30 days kept. Believed to be every ~5 min in August (**superseded**): on 2026-10-31 the file held 57 samples from 2026-09-30 to 2026-10-30, so gaps of hours to days. |
 | The server's rate-limit verdict lands in transcripts | `quotaLimits {status, rateLimitType, resetsAt (epoch s), overageStatus, overageDisabledReason}`. `org_level_disabled` overage ⇒ 100% is a hard stop. |
 | `statusLine` is CLI-only | The desktop app ignores it; upstream request anthropics/claude-code#41456. |
+| Claude Code **compacts idle chats itself** (`idleCompaction`, default on), but only some | 2026-12-17. Docs (settings reference, changelog 2.1.299 terminal / 2.1.314 desktop): a conversation on the one-hour TTL, at or over `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` (default 200000, floor 100000), idle "about an hour" with the computer awake, is summarized (about minute 54) and the summary is used on the next message once the cache has expired; needs `autoCompactEnabled`, and in the desktop app `precomputeCompactionEnabled`. In transcripts: a `system`/`compact_boundary` entry with `compactMetadata.trigger: "auto"` and `precomputed: true`, written on return, plus an `isCompactSummary` entry (which the script already reads). Measured on the development Mac, 651 main transcripts since 2026-09-21: first seen 2026-10-28 (2.1.308); in the last three weeks 26 of 96 idle gaps over 200k were compacted on return, 0 of 109 under 200k, and 174 of all 205 gaps still paid a full rewrite; a compacted resume still wrote a median 52k (263k before the gap); no silent trimming without a marker. Why three in four covered chats were skipped is **not established** (sleep, a closed process and plan or flag gates are guesses). `<project>/<sessionId>/precompact.json` holds a precomputed summary, but the seven found were written at ~323k during a turn, and a 344k chat idle 65 min on an awake Mac got no new one: **not** a usable "summary ready" signal. `idle_compact_min()` reads the user's `~/.claude/settings.json` and `settings.local.json` only. |
 | `UNUserNotificationCenter` depends on **where the app lives, not its signature** | 2026-10-31, macOS 26: fresh-bundle-id probes requesting provisional authorization were granted, ad-hoc and Apple Development alike, from `~/Applications`, `~/Desktop`, `~/Downloads` and a repo's `.build` folder (launched with `open` or directly), and refused with `UNErrorDomain Code=1` ("Notifications are not allowed for this application") from `/private/tmp`. The installed Apple Development CacheBar logs `notifications: UNUserNotificationCenter`. Superseded beliefs: "an Apple Development certificate is enough" (August) and "only Developer ID builds" (the morning of 2026-10-31, from probes that happened to live under `/private/tmp`) were both **wrong**. Developer ID itself is untested. |
-| `requestAuthorization` can't tell "switched off" from "refused" | 2026-12-10, macOS 27.2.1, on GcloudBar (same notification design): with "Allow notifications" off for the app in System Settings (`getNotificationSettings` → `authorizationStatus == .denied`), `requestAuthorization` came back with no grant **and** an error. So an error does not mean macOS refuses this copy; only the settings tell the two apart, and the app reads them after the request and on every tick. Superseded (2026-10-31): "an error means macOS refuses the app this route; no error and no grant means the user said no". |
+| `requestAuthorization` can't tell "switched off" from "refused" | 2026-12-10, macOS 27.2.1, on GcloudBar (same notification design): with "Allow notifications" off for the app in System Settings (`getNotificationSettings` → `authorizationStatus == .denied`), `requestAuthorization` came back with no grant **and** an error. So an error does not mean macOS refuses this copy; only the settings tell the two apart, and the app reads them after the request and on every tick. A request with no grant, no error and no recorded denial is routed `unanswered` (held, menu line, settings read again every tick). **Untested:** whether macOS ever answers that way was not observed; the route is defensive. Superseded (2026-10-31): "an error means macOS refuses the app this route; no error and no grant means the user said no". Superseded: until 2026-12-11 that last case was routed `off` and its posts dropped. |
 | `NSUserNotificationCenter` works without authorization, but **not on macOS 27 next to `UNUserNotificationCenter`** | 2026-12-10, macOS 27.2.1, GcloudBar's unified log: usernoted denies the deprecated center to a process that has already talked to `UNUserNotificationCenter` ("Legacy client … connecting to modern client. You can't mix modern clients with legacy clients", then "Denying message 3"). Nothing is delivered and the app is told nothing. Asking for authorization is such talk, so the app uses this fallback only below macOS 27 (`Notifier.legacyUsable`) and `osascript` from 27. Whether the fallback still works on macOS 26 and older is **untested** since. Before (2026-10-31, superseded as a general fact): deprecated, but delivers from an ad-hoc or Apple Development signed bundle with no authorization request, shown as the posting app with its icon; a newer notification with the same `identifier` replaces the one still showing; "the app's fallback wherever macOS refuses the native route". |
 | `/usr/bin/python3` is a stub without the Command Line Tools | Running it opens the CLT install dialog instead of running anything. `xcode-select -p` fails without CLT and never prompts, so `Pythons.vet` checks it first and never runs the stub. |
 | Gatekeeper no longer lets right-click → Open bypass it (macOS 15+) | Un-notarized downloads need **System Settings → Privacy & Security → Open Anyway**, or `xattr -dr com.apple.quarantine`. Release notes say so whenever a build isn't notarized. |

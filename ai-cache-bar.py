@@ -157,6 +157,36 @@ def save_json(path, obj):
         return False
 
 
+def idle_compact_min():
+    """Context size (tokens) from which Claude Code's own idle compaction covers a
+    chat, or None when it is switched off.
+
+    Claude Code summarizes a conversation left idle for about an hour and resumes
+    from that summary once the prompt cache has expired ("idleCompaction", on by
+    default). Its threshold is CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS (default 200000,
+    values below 100000 are raised to it). Both are read from the user's own
+    ~/.claude settings; a project's settings are not looked at.
+    AI_CACHE_IDLE_COMPACT_MIN overrides what is found there (0: off).
+    """
+    forced = _env_int("AI_CACHE_IDLE_COMPACT_MIN")
+    if forced is not None:
+        return max(100000, forced) if forced > 0 else None
+    merged, env = {}, {}
+    for name in ("settings.json", "settings.local.json"):
+        found = load_json(os.path.join(HOME, ".claude", name), {})
+        if isinstance(found, dict):
+            merged.update(found)
+            if isinstance(found.get("env"), dict):
+                env.update(found["env"])
+    if (merged.get("idleCompaction") is False or merged.get("autoCompactEnabled") is False
+            or str(env.get("DISABLE_AUTO_COMPACT", "")).lower() in ("1", "true")):
+        return None
+    try:
+        return max(100000, int(env.get("CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS", 200000)))
+    except (TypeError, ValueError):
+        return 200000
+
+
 def _fresh(stamp, now, span):
     """stamp lies within the last `span` seconds (a future stamp — the clock was
     pinned earlier than the cache — counts as stale)."""
@@ -678,6 +708,7 @@ def warn_for(ttl):
 def claude_sessions(now, titles, paths, per_pct_5h):
     out = {}
     owners = worktree_owners()
+    idle_min = idle_compact_min()
     for path in paths:
         tail = tail_lines(path)
         last = prev = compact_at = ttl = None
@@ -710,6 +741,8 @@ def claude_sessions(now, titles, paths, per_pct_5h):
                 break
         if not last:
             continue
+        # The tier the chat really is on, before a test pins the TTL.
+        tier = ttl if ttl is not None else DEFAULT_TTL
         if TTL_OVERRIDE is not None:
             ttl = TTL_OVERRIDE
         elif ttl is None:
@@ -768,6 +801,12 @@ def claude_sessions(now, titles, paths, per_pct_5h):
             "app_session": app_session,
             "path": path,
         }
+        # Claude Code's idle compaction covers this chat: on the 1-hour tier and
+        # at least its threshold in size. That much is known. Whether it ran is
+        # not (its process must be alive and the Mac awake around minute 54), so
+        # the texts only say "unless".
+        row["idle_compact"] = bool(idle_min is not None and tier == 3600
+                                   and row["context"] >= idle_min)
         if compact_at is not None and compact_at > at:
             # Compacted since the last turn: the old prefix is gone from the
             # conversation (so reporting its size and TTL is doubly wrong) and
@@ -780,6 +819,7 @@ def claude_sessions(now, titles, paths, per_pct_5h):
                 "context": 0,
                 "ttl_known": False,
                 "compacted_at": int(compact_at),
+                "idle_compact": False,
             })
         if sid not in out or out[sid]["age"] > row["age"]:
             out[sid] = row
@@ -1037,7 +1077,9 @@ def describe(r):
     if r["state"] == "est_gone":
         return "likely evicted — idle %s%s" % (hms(r["age"]), hit)
     if r["state"] == "cold":
-        return "cold %s — rewrites %s" % (hms(r["age"]), kt(r["cached"]))
+        return "cold %s — rewrites %s%s" % (
+            hms(r["age"]), kt(r["cached"]),
+            ", unless idle compaction ran" if r.get("idle_compact") else "")
     return "%s left · %s" % (hms(r["left"]), kt(r["cached"]))
 
 
@@ -1168,8 +1210,10 @@ def render_notify(rows, b=None):
         elif r["state"] == "cold":
             # list prices: a 1h-tier write is 2x base input, a 5-minute one 1.25x
             notify(r["display"],
-                   "Cache went cold — next turn rewrites %s at %s instead of reading at 0.1x."
-                   % (kt(r["cached"]), "1.25x" if ttl <= 300 else "2x"))
+                   "Cache went cold — next turn rewrites %s at %s instead of reading at 0.1x.%s"
+                   % (kt(r["cached"]), "1.25x" if ttl <= 300 else "2x",
+                      " Less if Claude Code's idle compaction ran."
+                      if r.get("idle_compact") else ""))
     save_json(STATE, current)
 
 

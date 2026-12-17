@@ -64,7 +64,15 @@ contract() {  # label json-file expected-source
   local label=$1
   if "$python" - "$2" "$3" <<'EOF'
 import json, sys
-b = json.load(open(sys.argv[1]))["budget"]
+doc = json.load(open(sys.argv[1]))
+# Claude Code's idle compaction covers a chat on the 1-hour tier from 200000 tokens.
+claude = [r for r in doc["sessions"] if r["tool"] == "claude"]
+for r in claude:
+    want = r["state"] != "compacted" and r["ttl"] == 3600 and r["context"] >= 200000
+    assert r["idle_compact"] is want, "%s: idle_compact %r" % (r["display"], r["idle_compact"])
+assert any(r["idle_compact"] and r["state"] == "cold" for r in claude), "no covered cold chat"
+assert any(not r["idle_compact"] for r in claude), "no chat outside idle compaction"
+b = doc["budget"]
 c = b["calibration"]
 assert sorted(c) == ["per_pct_5h", "source", "windows"], c
 assert c["source"] == sys.argv[2], "source %r, expected %r" % (c["source"], sys.argv[2])

@@ -29,6 +29,9 @@ let appEnv = ProcessInfo.processInfo.environment
 /// Test hook: CACHEBAR_TIME_SCALE=30 polls 30x as often.
 let timeScale = Double(appEnv["CACHEBAR_TIME_SCALE"] ?? "").flatMap { $0 > 0 && $0.isFinite ? $0 : nil } ?? 1
 let pollEvery: TimeInterval = max(0.1, 15 / timeScale)
+/// Polls that a transcript write asks for (Watch.swift) keep this far apart: a
+/// chat that is streaming writes many times a second.
+let watchGap: TimeInterval = 2 / timeScale
 /// A poll still running after this is killed; polls never overlap.
 let scriptTimeout: TimeInterval = 20
 /// `--calibrate` scans up to a month of transcripts: give it room.
@@ -70,6 +73,9 @@ struct Session: Decodable, Identifiable {
     let rewrite_pct_5h: Double?
     /// The chat's cache tier in seconds (claude rows; older scripts omit it).
     let ttl: Int?
+    /// Claude Code's own idle compaction covers this chat (the script decides;
+    /// older scripts omit it). Whether it ran is not known, so texts say "unless".
+    let idle_compact: Bool?
 
     var id: String { session }
 
@@ -107,6 +113,7 @@ struct Session: Decodable, Identifiable {
             return "likely evicted — idle \(hms(age))\(hit)"
         case "cold":
             return "cold \(hms(age)) — rewrites \(kt(cached))"
+                + ((idle_compact ?? false) ? ", unless idle compaction ran" : "")
         default:
             return "\(hms(left)) left · \(kt(cached))"
         }
@@ -235,8 +242,8 @@ func describe(_ error: Error) -> String {
 // MARK: - Notifications
 
 /// What a click does: on a notification, or on the menu's line about notifications
-/// being off. Never "open the chat": no deep link into an existing chat is safe
-/// (AGENTS.md, Hazards), so chat notifications carry none.
+/// that can't arrive. Never "open the chat": no deep link into an existing chat is
+/// safe (AGENTS.md, Hazards), so chat notifications carry none.
 enum NoteAction: String {
     /// Open the newer release's page.
     case update
@@ -268,10 +275,14 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     enum Route: Equatable {
         /// macOS hasn't answered yet (its permission prompt may be showing).
         case pending
+        /// macOS answered the request with nothing on record: no yes, no no, no
+        /// refusal (a prompt that went unanswered). Held as while pending, and
+        /// the menu says so.
+        case unanswered
         case native
-        /// Off for CacheBar in System Settings: the prompt was answered with no, or
-        /// went unanswered. Respected — nothing is posted through another route —
-        /// but the menu says so, as a silent CacheBar looks like a broken one.
+        /// Off for CacheBar in System Settings. Respected — nothing is posted
+        /// through another route — but the menu says so, as a silent CacheBar
+        /// looks like a broken one.
         case off
         /// macOS refuses this copy the native route (seen for an app under
         /// /private/tmp, whatever its signature), with its reason.
@@ -288,29 +299,50 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         let at = Date()
     }
 
+    private enum Channel: String {
+        case native = "UNUserNotificationCenter"
+        case legacy = "NSUserNotificationCenter"
+        case script = "osascript"
+    }
+
     private(set) var route = Route.pending {
         didSet { if route != oldValue { onChange?(route) } }
     }
-    /// Called on the main thread when the route changes (the menu's line).
+    /// Called on the main thread when the route changes (the menu's note).
     var onChange: ((Route) -> Void)?
     /// Posted before macOS answered; delivered once it has, the newest per group.
     private var held: [Note] = []
     /// A held notification older than this is dropped instead: "5m left" is no
     /// longer true by the time a prompt that sat unanswered gets its yes.
-    private static let heldLimit: TimeInterval = 300
+    private static let heldLimit: TimeInterval = 300 / timeScale
     /// Test hook: the inbox's "click" performs the last notification's action.
     private(set) var lastAction: NoteAction?
 
-    /// Test hook: CACHEBAR_TEST_NOTIFICATIONS=off|refused|native stands in for
-    /// macOS's answer, which a test can't set.
-    private let forced: Route? = {
-        switch appEnv["CACHEBAR_TEST_NOTIFICATIONS"] {
+    /// Test hook: CACHEBAR_NO_BANNERS=1 logs each delivery instead of making it.
+    private var banners: Bool { !noBanners }
+    /// Test hook: CACHEBAR_TEST_NOTIFICATIONS=off|refused|native|pending|unanswered
+    /// stands in for macOS's answer, which a test can't set; the inbox's
+    /// "notifications <answer>" changes it while running (`force`).
+    private var forced = Notifier.testRoute(appEnv["CACHEBAR_TEST_NOTIFICATIONS"])
+
+    private static func testRoute(_ name: String?) -> Route? {
+        switch name {
         case "off": return .off
         case "refused": return .refused("test")
         case "native": return .native
+        case "pending": return .pending
+        case "unanswered": return .unanswered
         default: return nil
         }
-    }()
+    }
+
+    /// Test hook: macOS's answer changes while the app runs (a switch flipped in
+    /// System Settings, a prompt answered).
+    func force(_ name: String) {
+        guard let new = Self.testRoute(name) else { return }
+        forced = new
+        settle(new)
+    }
 
     /// macOS 27 denies NSUserNotificationCenter to a process that has talked to
     /// UNUserNotificationCenter ("You can't mix modern clients with legacy
@@ -327,10 +359,15 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
         guard Bundle.main.bundleIdentifier != nil else {
             debug("notifications: osascript (no app bundle)")
-            route = .script
+            settle(.script)
             return
         }
-        guard !noBanners else { return }
+        guard banners else {
+            // Nothing is delivered, so there is nothing to ask macOS.
+            debug("notifications: logged, not delivered (CACHEBAR_NO_BANNERS)")
+            settle(.native, quiet: true)
+            return
+        }
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         center.requestAuthorization(options: [.alert, .sound]) { granted, error in
@@ -345,15 +382,17 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    /// Ask again: System Settings may have been changed since (every tick).
+    /// Ask again: System Settings may have been changed since (every tick), also
+    /// while the request is still out or went unanswered.
     func refresh() {
-        guard !noBanners, forced == nil, route != .pending, route != .script else { return }
+        guard banners, forced == nil, route != .script else { return }
         UNUserNotificationCenter.current().getNotificationSettings { settings in
             let status = settings.authorizationStatus
             DispatchQueue.main.async {
                 switch status {
                 case .authorized, .provisional: self.settle(.native)
                 case .denied: self.settle(.off)
+                // Nothing on record: what the request made of it stands.
                 default: break
                 }
             }
@@ -363,8 +402,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     static func route(granted: Bool, status: UNAuthorizationStatus, why: String?) -> Route {
         if granted || status == .authorized || status == .provisional { return .native }
         if status == .denied { return .off }
-        // No grant, no error, no recorded denial: the prompt was just declined.
-        return why.map { .refused($0) } ?? .off
+        // Nothing on record. With an error macOS refuses this copy; without one
+        // the prompt went unanswered.
+        return why.map { .refused($0) } ?? .unanswered
     }
 
     static func describe(_ error: Error) -> String {
@@ -372,16 +412,20 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         return "\(e.domain) \(e.code): \(e.localizedDescription)"
     }
 
-    private func settle(_ new: Route) {
+    private func settle(_ new: Route, quiet: Bool = false) {
         guard new != route else { return }
-        switch new {
-        case .native: debug("notifications: UNUserNotificationCenter")
-        case .off: debug("notifications: off for CacheBar in System Settings")
-        case .refused(let why):
-            debug("notifications: \(legacyUsable ? "NSUserNotificationCenter" : "osascript") (native refused: \(why))")
-        case .pending, .script: break
+        if !quiet {
+            switch new {
+            case .native: debug("notifications: UNUserNotificationCenter")
+            case .off: debug("notifications: off for CacheBar in System Settings")
+            case .unanswered: debug("notifications: macOS has no answer on record")
+            case .refused(let why):
+                debug("notifications: \(legacyUsable ? "NSUserNotificationCenter" : "osascript") (native refused: \(why))")
+            case .pending, .script: break
+            }
         }
         route = new
+        guard new != .pending, new != .unanswered else { return }
         let waiting = held
         held = []
         for n in waiting {
@@ -398,6 +442,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         switch route {
         case .off:
             return ("⚠️ Notifications are off for CacheBar — open System Settings…", true)
+        case .unanswered:
+            return ("⚠️ Notifications for CacheBar aren't allowed yet — open System Settings…", true)
         case .refused where !legacyUsable:
             return ("⚠️ macOS refuses CacheBar's notifications here: plain banners that can't be clicked", false)
         default:
@@ -413,23 +459,38 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     /// One `group` per session: a session's newer banner replaces its own earlier
     /// one, never another session's.
-    func post(title: String, body: String, group: String = "cachebar", action: NoteAction? = nil) {
+    /// False when it was dropped because notifications are off, so a once-only
+    /// notice can be kept for when they are on again.
+    @discardableResult
+    func post(title: String, body: String, group: String = "cachebar", action: NoteAction? = nil) -> Bool {
         debug("notify: \(title) — \(body)" + (action.map { " [click: \($0.rawValue)]" } ?? ""))
         lastAction = action
-        if noBanners { return }
-        deliver(Note(title: title, body: body, group: group, action: action))
+        return deliver(Note(title: title, body: body, group: group, action: action))
     }
 
-    private func deliver(_ n: Note) {
+    @discardableResult
+    private func deliver(_ n: Note) -> Bool {
         let (title, body, group) = (n.title, n.body, n.group)
         let info: [String: Any] = n.action.map { [NoteAction.key: $0.rawValue] } ?? [:]
+        let channel: Channel
         switch route {
-        case .pending:
+        case .pending, .unanswered:
             held.removeAll { $0.group == group }
             held.append(n)
-            return
+            debug("notifications: held \"\(title)\" until macOS answers")
+            return true
         case .off:
-            return
+            debug("notifications: not posted, they are off: \"\(title)\"")
+            return false
+        case .native: channel = .native
+        case .refused where legacyUsable: channel = .legacy
+        case .refused, .script: channel = .script
+        }
+        guard banners else {
+            debug("deliver: \(channel.rawValue): \(title)")
+            return true
+        }
+        switch channel {
         case .native:
             let content = UNMutableNotificationContent()
             content.title = title
@@ -440,24 +501,22 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             ) { error in
                 if let error { debug("error: notification not accepted: \(Self.describe(error))") }
             }
-            return
-        case .refused where legacyUsable:
+        case .legacy:
             LegacyNotifier.shared.post(title: title, body: body, group: group, info: info)
-            return
-        case .refused, .script:
-            break
+        case .script:
+            // Title and body travel as arguments, never inside the script text, so a
+            // chat title can't break (or inject into) the AppleScript; "--" keeps a
+            // title that starts with "-" from being read as an osascript option.
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            proc.arguments = ["-e", "on run argv",
+                              "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
+                              "-e", "end run", "--", title, body]
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            try? proc.run()
         }
-        // Title and body travel as arguments, never inside the script text, so a
-        // chat title can't break (or inject into) the AppleScript; "--" keeps a
-        // title that starts with "-" from being read as an osascript option.
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        proc.arguments = ["-e", "on run argv",
-                          "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
-                          "-e", "end run", "--", title, body]
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        try? proc.run()
+        return true
     }
 
     // LSUIElement apps are never "frontmost" in the usual sense; show banners anyway.
@@ -694,8 +753,12 @@ final class Monitor: ObservableObject {
             guard prefs != oldValue else { return }
             prefs.save()
             // A longer look-back brings in chats that were already cold: record
-            // them on the next poll instead of announcing them as news.
-            if prefs.lookback.envValue != oldValue.lookback.envValue { seeded = false }
+            // them on the next poll instead of announcing them as news. A poll
+            // already running still has the old look-back, so it is not that poll.
+            if prefs.lookback.envValue != oldValue.lookback.envValue {
+                seeded = false
+                seedFrom = Date()
+            }
             refresh()
         }
     }
@@ -735,17 +798,23 @@ final class Monitor: ObservableObject {
     /// Between the Mac's willSleep and didWake: no polls, so nothing that changed
     /// while asleep is announced (didWake records it instead).
     private var asleep = false
-    /// The last wake. A poll that started before it saw the Mac before sleep, so
-    /// it records quietly and leaves the next poll to seed from.
-    private var wokeAt: Date?
+    /// The last wake or look-back change. A poll that started before it saw the
+    /// Mac before sleep, or the old look-back, so it records quietly and leaves
+    /// the next poll to seed from.
+    private var seedFrom: Date?
     private var timer: Timer?
-    private lazy var watcher = ChatWatcher { [weak self] in self?.refresh() }
+    private lazy var watcher = ChatWatcher { [weak self] in self?.chatsChanged() }
+    private var lastPollStart: Date?
+    private var watchWaiting = false
+    /// A failed update check is tried again from this time (`updateRetryEvery`).
+    private var updateRetryAt: Date?
     private var sigterm: DispatchSourceSignal?
 
     func start() {
         Notifier.shared.onChange = { [weak self] _ in
             let note = Notifier.shared.note
-            debug("menu note: \(note?.text ?? "none")")
+            debug("menu note: \(note?.text ?? "none")"
+                + (note != nil && self?.prefs.notifies == false ? " (hidden: CacheBar's Notifications setting is off)" : ""))
             self?.notificationNote = note
         }
         Notifier.shared.requestAuthorization()
@@ -791,7 +860,7 @@ final class Monitor: ObservableObject {
         // The switch in System Settings may have been flipped since.
         Notifier.shared.refresh()
         watcher.update()
-        if prefs.checksUpdates, !asleep,
+        if prefs.checksUpdates, !asleep, updateRetryAt.map({ Date() >= $0 }) ?? true,
            lastUpdateCheck.map({ Date().timeIntervalSince($0) >= updateCheckEvery }) ?? true {
             checkForUpdates()
         }
@@ -899,12 +968,14 @@ final class Monitor: ObservableObject {
         let d = UserDefaults.standard
         guard report.failures > 0, prefs.notifies, d.string(forKey: "compatNotified") != report.key,
               let first = report.items.first(where: { !$0.ok && $0.fatal }) else { return }
-        d.set(report.key, forKey: "compatNotified")
-        Notifier.shared.post(
+        // Remembered only once it was posted (see checkForUpdates).
+        if Notifier.shared.post(
             title: "CacheBar can't read part of your chats",
             body: "\(report.key) changed what CacheBar relies on: \(first.serves)"
                 + (report.failures > 1 ? " (+\(report.failures - 1) more)" : "") + ". Click for details.",
-            group: "cachebar-compat", action: .settings)
+            group: "cachebar-compat", action: .settings) {
+            d.set(report.key, forKey: "compatNotified")
+        }
     }
 
     // MARK: Updates
@@ -917,10 +988,11 @@ final class Monitor: ObservableObject {
         return l
     }
 
+    /// Daily, and from Settings; a check that failed (offline at login, say) is
+    /// tried again after `updateRetryEvery`.
     func checkForUpdates() {
         guard !checkingUpdates else { return }
         checkingUpdates = true
-        UserDefaults.standard.set(Date(), forKey: "lastUpdateCheck")
         updateStatus = "Checking…"
         Updates.fetchLatest { [weak self] result in
             guard let self else { return }
@@ -929,9 +1001,12 @@ final class Monitor: ObservableObject {
             case .failure(let e):
                 debug("update check failed: \(e.localizedDescription)")
                 self.updateStatus = "Check failed: \(e.localizedDescription)"
+                self.updateRetryAt = Date().addingTimeInterval(updateRetryEvery)
             case .success(let r):
                 debug("update check: latest \(r.version), running \(Updates.currentVersion)")
+                self.updateRetryAt = nil
                 let d = UserDefaults.standard
+                d.set(Date(), forKey: "lastUpdateCheck")
                 d.set(r.version, forKey: "latestVersion")
                 d.set(r.page.absoluteString, forKey: "latestPage")
                 self.latest = r
@@ -940,11 +1015,15 @@ final class Monitor: ObservableObject {
                     return
                 }
                 self.updateStatus = "CacheBar \(u.version) is available"
-                if d.string(forKey: "updateNotified") != u.version {
+                // A banner like the others: not with the Notifications setting
+                // off (the menu item still says it). Remembered only once it was
+                // posted, so with notifications off in System Settings it is said
+                // when they are on again.
+                if self.prefs.notifies, d.string(forKey: "updateNotified") != u.version,
+                   Notifier.shared.post(title: "CacheBar \(u.version) is available",
+                                        body: "You have \(Updates.currentVersion). Click to open the release page.",
+                                        group: "cachebar-update", action: .update) {
                     d.set(u.version, forKey: "updateNotified")
-                    Notifier.shared.post(title: "CacheBar \(u.version) is available",
-                                         body: "You have \(Updates.currentVersion). Click to open the release page.",
-                                         group: "cachebar-update", action: .update)
                 }
             }
         }
@@ -965,7 +1044,7 @@ final class Monitor: ObservableObject {
         if fromSleep || asleep {
             asleep = false
             seeded = false
-            wokeAt = Date()
+            seedFrom = Date()
             debug("wake: recording what changed while asleep, not announcing it")
         } else {
             debug("unlock: refresh")
@@ -974,7 +1053,8 @@ final class Monitor: ObservableObject {
     }
 
     /// Test hook: CACHEBAR_TEST_INBOX names a file of actions (one per line),
-    /// consumed on the next tick — a script can't click the menu or sleep the Mac.
+    /// consumed on the next tick — a script can't click the menu, sleep the Mac
+    /// or flip a switch in System Settings.
     private func readInbox() {
         guard let path = appEnv["CACHEBAR_TEST_INBOX"],
               let text = try? String(contentsOfFile: path, encoding: .utf8) else { return }
@@ -992,8 +1072,27 @@ final class Monitor: ObservableObject {
             case "compat": checkCompat()
             case "settings": SettingsWindow.shared.show()
             case "notification settings": NoteAction.notifications.perform()
+            case let a where a.hasPrefix("notifications "):
+                Notifier.shared.force(String(a.dropFirst("notifications ".count)))
             default: break
             }
+        }
+    }
+
+    /// A chat's transcript changed (Watch.swift): poll, but `watchGap` after the
+    /// last poll began at the earliest. The last write of a burst still gets its
+    /// poll, as one is left waiting for it.
+    private func chatsChanged() {
+        guard !watchWaiting else { return }
+        let wait = lastPollStart.map { watchGap - Date().timeIntervalSince($0) } ?? 0
+        guard wait > 0 else {
+            refresh()
+            return
+        }
+        watchWaiting = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            self?.watchWaiting = false
+            self?.refresh()
         }
     }
 
@@ -1018,6 +1117,7 @@ final class Monitor: ObservableObject {
         let env = prefs.scriptEnv
         let script = scriptPath
         let started = Date()
+        lastPollStart = started
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let result = PollResult.read(runTool(py.path, [script, "--json"], env: env, timeout: scriptTimeout))
             DispatchQueue.main.async { self?.finish(result, python: py, started: started) }
@@ -1029,7 +1129,7 @@ final class Monitor: ObservableObject {
         switch result {
         case .data(let rows, let b):
             problem = nil
-            apply(rows, b, seeds: wokeAt.map { started >= $0 } ?? true)
+            apply(rows, b, seeds: seedFrom.map { started >= $0 } ?? true)
         case .failed(let why):
             fail(why)
         case .pythonGone(let why):
@@ -1050,8 +1150,8 @@ final class Monitor: ObservableObject {
         debug("error: \(why)")
     }
 
-    /// `seeds` false: data from before a wake, recorded but never the baseline
-    /// that later polls announce against.
+    /// `seeds` false: data from before a wake or a look-back change, recorded but
+    /// never the baseline that later polls announce against.
     private func apply(_ rows: [Session], _ newBudget: Budget?, seeds: Bool = true) {
         sessions = rows
         budget = newBudget
@@ -1101,7 +1201,8 @@ final class Monitor: ObservableObject {
                 Notifier.shared.post(
                     title: row.display,
                     body: "Cache went cold — next turn rewrites \(kt(row.cached)) at \(ttl <= 300 ? "1.25x" : "2x") "
-                        + "instead of reading at 0.1x.",
+                        + "instead of reading at 0.1x."
+                        + ((row.idle_compact ?? false) ? " Less if Claude Code's idle compaction ran." : ""),
                     group: "cachebar-\(row.session)")
             }
         }
@@ -1123,8 +1224,7 @@ final class Monitor: ObservableObject {
         if seeds { seeded = true }
     }
 
-    /// Verifies delivery end to end, and triggers the authorization prompt on a
-    /// first run.
+    /// Verifies delivery end to end.
     func sendTestNotification() {
         Notifier.shared.post(
             title: "CacheBar test notification",
