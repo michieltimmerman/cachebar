@@ -134,6 +134,37 @@ compat_case "--compat" compat 0 ""
 compat_case "--compat (cache fields renamed)" compat-broken 1 's/cache_read_input_tokens/cache_reads/g'
 compat_case "--compat (no titles)" compat-untitled 0 's/"ai-title"/"ai-label"/g; s/"custom-title"/"custom-label"/g'
 
+# --compat claude:PATH codex:PATH: a tool's executable keeps its strings in a
+# table with no quotes around them (Claude Code 2.1.345), so every needle must
+# be found as bare text; a marker that is really gone is named and fails.
+exe_case() {  # label expected-exit expected-text [dropped-needle]
+  local label=$1 want_rc=$2 want_text=$3 drop=${4:-} dir="$tmp/exe" out rc
+  mkdir -p "$dir"
+  "$python" - "$script" "$dir" "$drop" <<'EOF'
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("acb", sys.argv[1])
+spec = importlib.util.spec_from_loader("acb", loader)
+acb = importlib.util.module_from_spec(spec)
+loader.exec_module(acb)
+for tool, needles in (("claude", acb.CLAUDE_NEEDLES), ("codex", acb.CODEX_NEEDLES)):
+    assert not any('"' in n or "'" in n for n, _, _ in needles), "a %s needle has a quote" % tool
+    table = "".join("Auto Mode Active" + n + "agent-evicted" for n, _, _ in needles if n != sys.argv[3])
+    with open("%s/%s" % (sys.argv[2], tool), "wb") as fh:
+        fh.write(b"\xcf\xfa\xed\xfe" + table.encode() + b"\0")
+EOF
+  set +e
+  out=$(env -i HOME="$tmp/home-exe" PATH=/usr/bin:/bin PYTHONIOENCODING=utf-8 PYTHONDONTWRITEBYTECODE=1 \
+    "$python" "$script" --compat "claude:$dir/claude" "codex:$dir/codex" 2>&1)
+  rc=$?
+  set -e
+  if [ "$rc" = "$want_rc" ] && grep -qF -- "$want_text" <<< "$out"; then pass=$((pass + 1)); else
+    fail=$((fail + 1)); failed="$failed $label"; echo "FAIL $label: exit $rc, expected $want_rc and \"$want_text\""
+    echo "$out" | head -20
+  fi
+}
+exe_case "--compat executables (strings without quotes)" 0 "checks pass"
+exe_case "--compat executables (a marker is gone)" 1 "<synthetic> is no longer in" "<synthetic>"
+
 if [ "$update" = 1 ]; then
   echo "script-tests: goldens rewritten in $golden ($fail contract failure(s))"
 else

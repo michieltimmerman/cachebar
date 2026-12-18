@@ -1236,6 +1236,10 @@ COMPAT_TITLE_SCAN = 5  # newest transcripts read whole for title entries
 
 # (needle, what it serves, fatal). Verified 2026-11-27: all present in Claude
 # Code 2.1.325's binary and in the Codex CLI the ChatGPT app ships.
+# A needle is the bare text, never with quotes around it: Claude Code's binary
+# keeps its strings in a table without them (seen in 2.1.345 and 2.1.347,
+# 2026-12-17), so '"<synthetic>"' was reported lost while the marker was still
+# there and still written. The script tests check that no needle needs a quote.
 CLAUDE_NEEDLES = (
     ("cache_read_input_tokens", "each chat's cached size", True),
     ("cache_creation_input_tokens", "cache writes (cold tax, plan budget)", True),
@@ -1244,9 +1248,9 @@ CLAUDE_NEEDLES = (
     ("requestId", "turns are told apart (streaming partials, retries)", True),
     ("isSidechain", "subagent turns stay out of the chat rows", True),
     ("isCompactSummary", "a compaction is noticed (the compacted state)", True),
-    ('"<synthetic>"', "rate-limit notices and compaction stubs are skipped", True),
-    ('"custom-title"', "titles you give a chat", False),
-    ('"ai-title"', "generated chat titles", False),
+    ("<synthetic>", "rate-limit notices and compaction stubs are skipped", True),
+    ("custom-title", "titles you give a chat", False),
+    ("ai-title", "generated chat titles", False),
     ("quotaLimits", "the rate-limit reset line", False),
 )
 CODEX_NEEDLES = (
